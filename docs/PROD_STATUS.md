@@ -1,16 +1,18 @@
 # Prod status
 
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
-unit), schema v7. Verified 2026-12-05: `/api/health` answers, the served
-bundle is the sanitized build (no message bodies, JIDs, or participant
-names), and `/api/*` requires a session.
+unit), schema v7. Verified 2026-12-05:
 
-Two things are **not** done and should not be assumed live:
+- NPM proxy host id 27 is behind access list 1 `wac-basic-auth`; requests
+  without credentials get `401`. The app's own session login sits behind it.
+- The served bundle is the sanitized build — no message bodies, JIDs, or
+  participant names.
+- `/api/health` is reachable only behind Basic Auth and discloses
+  reachability only (no store path, row counts, or upstream URL).
+- `/api/*` data routes require a session; unauthenticated calls get `401`.
 
-- **Network-level access control.** The RUNBOOK calls for an NPM Basic Auth
-  access list in front of this host. The NPM proxy host (id 27) currently has
-  `access_list_id = 0`. Application login gates the data, but the login page
-  and `/api/health` are reachable by anyone.
+One thing is **not** done and should not be assumed live:
+
 - **Scheduling.** No cron/systemd timer exists for the 3h sync or the daily
   backup. They run only when invoked by hand.
 

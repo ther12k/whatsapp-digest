@@ -34,6 +34,12 @@ ther12k. Companion to the design doc
   configuration; this repository does not prove its current state.
 - Never expose the app directly to the internet. The intended deployment
   binds to `127.0.0.1`; NPM is the public entry point.
+- **Verified 2026-12-05:** NPM proxy host id 27
+  (`wac.rizeva.my.id` → `127.0.0.1:3002`) is attached to access list 1
+  `wac-basic-auth`. Unauthenticated requests get `401` with
+  `WWW-Authenticate: Basic realm="Authorization required"`. Credentials are
+  in the operator's password manager, not in this repo. The app's own
+  session login sits behind that.
 
 ## 1. Deployment map
 
