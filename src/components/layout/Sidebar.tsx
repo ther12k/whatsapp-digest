@@ -54,7 +54,8 @@ export function Sidebar({ page }: { page: Page }) {
   const [ws, setWs] = useState(false);
   const running = (live.jobsApi?.jobs ?? []).filter((j) => String((j as Record<string, unknown>).status) === 'running').length;
   const chatCount = live.chats.length;
-  const digestCount = live.digestsApi?.months.length ?? 2;
+  // Stored digests only: a month with no window is not a digest.
+  const digestCount = (live.digestsApi?.months ?? []).filter((m) => m.sections > 0).length;
 
   return (
     <aside className="flex h-screen w-[236px] shrink-0 flex-col border-r border-line bg-bg-soft">
@@ -158,7 +159,9 @@ export function Sidebar({ page }: { page: Page }) {
           <div className="mt-1.5 text-xs leading-relaxed text-ink-2">
             {live.total.all} stored messages · {live.total.nov} Nov · {live.total.dec} Dec.
             <br />
-            Digest not yet generated.
+            {digestCount === 0
+              ? 'No digest generated yet.'
+              : `${digestCount} digest${digestCount === 1 ? '' : 's'} stored · ${(live.digestsApi?.months ?? []).filter((m) => m.sections > 0).map((m) => `${m.period} ${m.digest_ui_label.toLowerCase()}`).join(', ')}.`}
           </div>
           <button
             type="button"
