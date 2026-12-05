@@ -25,7 +25,7 @@
 import type { Database } from "bun:sqlite";
 import type { AppConfig } from "./config";
 import { newId, nowIso, opsLog } from "./db";
-import { callModel, generationConfig, providerOf, type LlmMessage } from "./llm";
+import { callModel, generationConfig, providerOf, type GenerationConfig, type LlmMessage } from "./llm";
 import { getSettings } from "./settings";
 
 export const PROMPT_VERSION = "digest-p1";
@@ -424,7 +424,7 @@ export async function generateDigest(
   db.query(
     `INSERT INTO digest_jobs (id, kind, status, attempt, max_attempts, started_at, chat_jid, period, provider, model)
      VALUES (?, 'digest', 'running', 1, 1, ?, ?, ?, ?, ?)`,
-  ).run(jobId, nowIso(), chatJid, period, providerOf(cfg.primary), cfg.primary);
+  ).run(jobId, nowIso(), chatJid, period, providerOf(cfg.primary, cfg.provider), cfg.primary);
   opsLog(db, "digest_started", {
     jobId, chatJid,
     detail: JSON.stringify({ period, messages: messages.length, model: cfg.primary, fallbacks: cfg.fallbacks }),
@@ -633,6 +633,9 @@ export function generationState(db: Database): {
   primary: string;
   submodel: string;
   fallbacks: string[];
+  provider: string;
+  /** env / app / default for each model value. */
+  sources: GenerationConfig["sources"];
   api_key_present: boolean;
   running: boolean;
   running_period: string | null;
@@ -669,6 +672,8 @@ export function generationState(db: Database): {
     primary: cfg.primary,
     submodel: cfg.submodel,
     fallbacks: cfg.fallbacks,
+    provider: cfg.provider,
+    sources: cfg.sources,
     api_key_present: cfg.apiKey !== null,
     running: digestRunRunning(),
     running_period: background?.period ?? null,

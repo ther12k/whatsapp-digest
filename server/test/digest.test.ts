@@ -471,10 +471,13 @@ describe("period + provider helpers (pure)", () => {
     expect(digestProblem(db, GROUP_JID, "2023-01")).toContain("No stored messages");
   });
 
-  test("providerOf splits a 9Router model id and labels a bare id as the gateway", () => {
+  test("providerOf splits a vendor-prefixed id and labels a bare id with the configured provider", () => {
     expect(providerOf("ccs/gpt-6-luna")).toBe("ccs");
     expect(providerOf("glm/glm-5.4")).toBe("glm");
-    expect(providerOf("gpt-6-luna")).toBe("gateway");
+    // A bare id is served by the configured gateway: DIGEST_MODEL_PROVIDER
+    // (default "9router"), never a hard-coded name.
+    expect(providerOf("gpt-6-luna")).toBe("9router");
+    expect(providerOf("gpt-6-luna", "openai")).toBe("openai");
   });
 });
 

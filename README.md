@@ -251,10 +251,39 @@ to be committed.
   intentionally not listed here — set them in GitHub, never in a file):
   - `GOWA_BASE_URL` — GOWA gateway URL (not a secret value, set as a variable)
   - `GOWA_API_KEY` — GOWA API key, if/when the gateway requires one
-  - `DIGEST_API_KEY` — API key for the configured digest endpoint
-    (the model ids and base URL are *settings*, not secrets)
+  - `DIGEST_API_KEY` — API key for the configured digest endpoint. The
+    model ids and base URL are ordinary configuration (env or Settings),
+    not secrets.
   - `APP_SESSION_SECRET` — session secret for real server-side login
     (required before any public deployment with real auth)
+
+## Test layers (adopted from the StandBoard review)
+
+Three layers, so a paid or networked check can never fail CI for the wrong
+reason:
+
+1. **Unit + API contract tests — default, no network.** `cd server && bun
+   test` runs everything against a temp SQLite file and a **stub**
+   OpenAI-compatible endpoint (`server/test/digest-models.test.ts`). No real
+   key, no external call. This is what CI runs.
+2. **Browser smoke tests — loopback, synthetic data.**
+   `npx playwright test --config playwright.config.ts` (9 tests) starts the
+   real backend on a random loopback port with a temp DB and the fictional
+   fixtures, then drives the built bundle in Chromium: first-run setup,
+   sign-in, wrong password, dashboard, chat reader, media filter, search,
+   digests empty state, settings, 401 media URLs, logout. CI runs this too;
+   it needs no key and touches no real archive.
+3. **Live QA smoke — opt-in only.** `DIGEST_LIVE_TEST=1 DIGEST_API_KEY=…
+   bun test test/live-digest.test.ts` calls the real 9Router endpoint and
+   measures which models answer, latency and token cost. It is skipped unless
+   `DIGEST_LIVE_TEST=1`; CI never sets that flag, so a quota reset can never
+   redden a build. It writes only to a temp database.
+
+Model names are configuration, not code: `DIGEST_ORCHESTRATOR_MODEL`,
+`DIGEST_SUBAGENT_MODEL`, `DIGEST_FALLBACK_MODELS`, `DIGEST_MODEL_PROVIDER`
+and `DIGEST_API_BASE_URL` (defaults in `.env.example`), overridable at
+runtime in Settings → Digest policy. The environment wins over the app
+setting, and every digest records the model that actually answered.
 
 ## Framework version (Elysia 2 RC)
 

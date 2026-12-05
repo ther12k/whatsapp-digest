@@ -6,6 +6,17 @@
 // ordered candidate list; the first that answers wins and is what
 // `model_provenance` records.
 //
+// Model selection comes from the environment FIRST, then from Settings, so
+// a deployment can pin the stack without touching the database while the
+// operator can still override it in the app at runtime:
+//   DIGEST_ORCHESTRATOR_MODEL  default "glm/glm-5.4"
+//   DIGEST_SUBAGENT_MODEL      default "ccs/gpt-6-luna"
+//   DIGEST_FALLBACK_MODELS     default "ccs/gpt-6-luna" (comma-separated)
+//   DIGEST_MODEL_PROVIDER      default "9router" (label when a model id has
+//                              no vendor/ prefix)
+//   DIGEST_API_BASE_URL        default "https://9router.halotec.my.id/v1"
+//   DIGEST_API_KEY             no default — absent means generation is off.
+//
 // Rules enforced here:
 // - No credential ever comes from the database or the repo. The API key
 //   is read from the process environment (DIGEST_API_KEY or
@@ -55,18 +66,49 @@ export function looksLikeSecret(value: string): boolean {
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 4_000;
 
+/** Defaults for the decided stack. Env vars override these; Settings
+ *  override the environment. */
+export const MODEL_DEFAULTS = {
+  orchestrator: "glm/glm-5.4",
+  subagent: "ccs/gpt-6-luna",
+  fallbacks: "ccs/gpt-6-luna",
+  provider: "9router",
+  baseUrl: "https://9router.halotec.my.id/v1",
+} as const;
+
+function env(name: string): string | undefined {
+  const v = process.env[name];
+  return v !== undefined && v.trim() !== "" ? v.trim() : undefined;
+}
+
+/** Where a resolved value came from — recorded so an operator can see
+ *  whether the env or the app setting won. */
+export type SettingSource = "env" | "app" | "default";
+
+function pick(envName: string, appValue: string | null | undefined, fallback: string): { value: string; source: SettingSource } {
+  const fromEnv = env(envName);
+  const fromApp = (appValue ?? "").trim();
+  if (fromEnv) return { value: fromEnv, source: "env" };
+  if (fromApp) return { value: fromApp, source: "app" };
+  return { value: fallback, source: "default" };
+}
+
 export interface GenerationConfig {
   enabled: boolean;
   baseUrl: string;
   /** Orchestrator: writes the final digest. */
   primary: string;
-  /** Submodel: does the per-chunk summaries when a month is chunked. */
+  /** Subagent model: writes the per-chunk summaries when a month is chunked. */
   submodel: string;
-  /** Ordered alternates for the orchestrator; the first that answers wins. */
+  /** Ordered alternates; the first that answers wins. */
   fallbacks: string[];
+  /** Provider label for model ids that carry no `vendor/` prefix. */
+  provider: string;
   apiKey: string | null;
   timeoutMs: number;
   maxOutputTokens: number;
+  /** Where each model value came from (env / app / default), for audit. */
+  sources: { orchestrator: SettingSource; subagent: SettingSource; fallbacks: SettingSource; baseUrl: SettingSource };
 }
 
 /** Which role's model list to use for one call. */
@@ -77,37 +119,48 @@ export type ModelRole = "primary" | "submodel";
  *  workspace. */
 export function generationConfig(db: Parameters<typeof getSettings>[0]): GenerationConfig & { problem: string | null } {
   const s = getSettings(db);
-  // A model id can carry its own provider prefix (9Router style,
-  // "ccs/gpt-6-luna"); the provider label is the first segment.
   const apiKey = process.env.DIGEST_API_KEY ?? process.env.OPENAI_API_KEY ?? null;
-  const fallbacks = s.digestFallbackModels
-    .split(",")
-    .map((m) => m.trim())
-    .filter((m) => m.length > 0);
+
+  const orchestrator = pick("DIGEST_ORCHESTRATOR_MODEL", s.digestPrimaryModel, MODEL_DEFAULTS.orchestrator);
+  const subagent = pick("DIGEST_SUBAGENT_MODEL", s.digestSubmodelModel, MODEL_DEFAULTS.subagent);
+  const fallbacks = pick("DIGEST_FALLBACK_MODELS", s.digestFallbackModels, MODEL_DEFAULTS.fallbacks);
+  const baseUrl = pick("DIGEST_API_BASE_URL", s.digestApiBaseUrl, MODEL_DEFAULTS.baseUrl);
+
   const cfg: GenerationConfig = {
     enabled: s.digestGenerationEnabled,
-    baseUrl: s.digestApiBaseUrl.trim().replace(/\/+$/, ""),
-    primary: (s.digestPrimaryModel ?? "").trim(),
-    submodel: (s.digestSubmodelModel ?? "").trim() || (s.digestPrimaryModel ?? "").trim(),
-    fallbacks,
+    baseUrl: baseUrl.value.trim().replace(/\/+$/, ""),
+    primary: orchestrator.value,
+    submodel: subagent.value || orchestrator.value,
+    fallbacks: fallbacks.value
+      .split(",")
+      .map((m) => m.trim())
+      .filter((m) => m.length > 0),
+    provider: env("DIGEST_MODEL_PROVIDER") ?? MODEL_DEFAULTS.provider,
     apiKey,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+    sources: {
+      orchestrator: orchestrator.source,
+      subagent: subagent.source,
+      fallbacks: fallbacks.source,
+      baseUrl: baseUrl.source,
+    },
   };
   let problem: string | null = null;
   if (!cfg.enabled) problem = "Digest generation is off (Settings → Digest policy → Generation enabled).";
   else if (!cfg.baseUrl) problem = "No API base URL is set (Settings → Digest policy).";
-  else if (!cfg.primary) problem = "No primary model is set (Settings → Digest policy).";
+  else if (!cfg.primary) problem = "No orchestrator model is set.";
   else if (!cfg.apiKey) problem = "No API key in the server environment (DIGEST_API_KEY or OPENAI_API_KEY). The app never stores the key.";
   return { ...cfg, problem };
 }
 
-/** Provider label for a model id: 9Router ids are `vendor/model`. */
-export function providerOf(model: string): string {
+/** Provider label for a model id. 9Router ids are `vendor/model`, so the
+ *  first segment is the provider; a bare id is served by the configured
+ *  gateway, whose label comes from DIGEST_MODEL_PROVIDER (default 9router). */
+export function providerOf(model: string, configuredProvider: string = MODEL_DEFAULTS.provider): string {
   const i = model.indexOf("/");
   if (i > 0) return model.slice(0, i);
-  // A bare id is served by the configured gateway, not a vendor API.
-  return "gateway";
+  return configuredProvider;
 }
 
 interface ChatCompletionBody {
@@ -220,7 +273,7 @@ export async function callModel(
   const candidates = candidatesFor(cfg, role);
   const attempts: LlmCallFailure["attempts"] = [];
   for (const model of candidates) {
-    const provider = providerOf(model);
+    const provider = providerOf(model, cfg.provider);
     const result = await callOnce(cfg, provider, model, messages);
     if (result.ok) return result;
     attempts.push(...result.attempts);
@@ -250,7 +303,7 @@ export async function probeModels(
     if (!model || seen.has(model)) continue;
     seen.add(model);
     const started = Date.now();
-    const result = await callOnce(cfg, providerOf(model), model, [
+    const result = await callOnce(cfg, providerOf(model, cfg.provider), model, [
       { role: "user", content: "Reply with the single word: ready" },
     ]);
     out.push(
@@ -267,7 +320,7 @@ export async function probeModels(
           }
         : {
             role,
-            provider: providerOf(model),
+            provider: providerOf(model, cfg.provider),
             model,
             ok: false,
             detail: result.error,

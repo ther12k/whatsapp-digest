@@ -54,3 +54,7 @@ server/.env
 # `git push` from a local checkout does not accidentally include
 # them unless the maintainer adds them deliberately.
 src/assets/fonts/*.woff2
+
+# Playwright smoke-test artifacts (never committed)
+test-results/
+playwright-report/
