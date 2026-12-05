@@ -8,9 +8,9 @@ The UI reads messages, chats, participants, jobs, schema, and settings
 from the backend API (`/api/*`) and its SQLite store, `history.db`.
 Archive-specific message excerpts and identifiers have been removed from
 the current frontend. Digest generation is not configured, and the current
-tree contains no real WhatsApp history database. Earlier public commits
-contain message bodies labeled as source material; removing them from the
-current tree does not remove them from Git history.
+tree contains no real WhatsApp history database. Git history was rewritten
+on 2026-12-05 to drop earlier commits that carried message bodies, JIDs, and
+participant names; the repository now starts from a single sanitized commit.
 
 ## Single store — the rule
 
