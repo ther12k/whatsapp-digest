@@ -52,6 +52,11 @@ exactly; npm `latest` is still the 1.4.32 stable line). Last verified
   in JSON, Markdown, and chat exports alike. A direct chat whose display
   name is a bare phone number is treated the same way in the chat scope,
   the Markdown title and the download filename (`chat_name_masked: true`).
+  Digest Markdown exports follow the same rule (chat header, exhibit
+  sender names, download filename — built from the masked chat name,
+  never the raw JID): a 2026-12-05 verification found the digest export
+  still printing raw bare-phone sender names, fixed in PR #9 and
+  re-verified live after deploy.
 - Passcodes and tokens in message text are replaced with `[REDACTED]`.
 - Masking is not exhaustive: review any export before sharing it.
 
