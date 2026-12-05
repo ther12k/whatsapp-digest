@@ -274,7 +274,7 @@ Digests. Daily backup currently = backup-on-server-start if none today
   as "Not decided yet".
 - Deployment target: ther12k, `wac.service` on port 3002 (127.0.0.1
   only), subdomain `wac.rizeva.my.id` via NPM. Real server-side login is
-  now live in the backend, but until the deployment itself is verified,
-  keep it behind NPM Basic Auth as well. See the runbook §"Read this
-  first" and §10 (pre-production checklist) before treating any
-  deployment as live.
+  the only gate: NPM Basic Auth was detached from the proxy host on
+  2026-12-05, so `/` and `/api/health` answer unauthenticated and every
+  data route needs a session. See the runbook §"Read this first" and §10
+  (pre-production checklist) before treating any deployment as live.

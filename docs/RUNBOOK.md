@@ -27,19 +27,25 @@ ther12k. Companion to the design doc
 
 ## ⚠️ Read this first — access control
 
-**Keep this deployment behind Nginx Proxy Manager (NPM) Basic Auth.**
+**The app's own session login is the only gate. No network-level auth.**
 
 - The backend implements server-side login and requires
   `APP_SESSION_SECRET` in production (see §6). Verify the deployed
   configuration; this repository does not prove its current state.
-- Never expose the app directly to the internet. The intended deployment
-  binds to `127.0.0.1`; NPM is the public entry point.
-- **Verified 2026-12-05:** NPM proxy host id 27
-  (`wac.rizeva.my.id` → `127.0.0.1:3002`) is attached to access list 1
-  `wac-basic-auth`. Unauthenticated requests get `401` with
-  `WWW-Authenticate: Basic realm="Authorization required"`. Credentials are
-  in the operator's password manager, not in this repo. The app's own
-  session login sits behind that.
+- The backend binds to `127.0.0.1`; NPM is the public entry point.
+- **State as of 2026-12-05:** NPM proxy host id 27
+  (`wac.rizeva.my.id` → `127.0.0.1:3002`) has `access_list_id = 0`. Access
+  list 1 `wac-basic-auth` still exists but is detached, and `auth_basic` is
+  absent from the generated nginx config. Unauthenticated `/` and
+  `/api/health` answer `200`; every `/api/*` data route answers `401` until
+  a session exists.
+- To restore Basic Auth: attach access list 1 to proxy host 27 in NPM (or
+  `PUT /api/nginx/proxy-hosts/27` with `{"access_list_id":1}`). Detaching
+  requires the same PUT — editing the DB row directly leaves the generated
+  `27.conf` stale and nginx keeps enforcing the old rules.
+- The RUNBOOK checklist in §10 previously assumed Basic Auth was on. Treat
+  any `[x]` on an access-control line as unverified unless the generated
+  config was checked.
 
 ## 1. Deployment map
 
@@ -47,7 +53,7 @@ ther12k. Companion to the design doc
 |---|---|
 | Host | ther12k (Oracle Linux, ARM) — SSH as `opc@ther12k` |
 | App service | `wac.service` (systemd **user** unit, enabled at boot), port **3002**, bound to **127.0.0.1 only** |
-| Public URL | `https://wac.rizeva.my.id` → NPM target `http://127.0.0.1:3002` (Basic Auth on) |
+| Public URL | `https://wac.rizeva.my.id` → NPM target `http://127.0.0.1:3002` (no NPM auth; app session login only) |
 | WhatsApp source | GOWA (go-whatsapp-web-multidevice), Podman container `gowa`, port **3001**, `127.0.0.1` only, logged in as **Kira** |
 | App database | SQLite, one file, WAL mode: `/home/opc/wac/server/data/history.db` (`DB_PATH` env) — **the single store** for messages, media metadata, digests, jobs, and settings. Owner-only permissions; `data/` is never committed to Git. On ther12k there is exactly one live DB file; the Muse VM's `server/data/history.db` is a dev-only copy |
 | Media files | On disk alongside the database (`server/data/media/<chat_jid>/<message_id>-<filename>`) — **not** inside the `.db`. Metadata (filename, type, size) is in the DB |
@@ -269,9 +275,9 @@ ephemeral secret is generated instead and all sessions die on restart
 — that warning in the logs means the real secret is not set.
 
 Real server-side login is live (`POST /api/auth/login`, session cookie
-`wd_session`, server-side sessions in `history.db`). NPM Basic Auth
-stays on as well until its removal is explicitly decided — the login
-screen is not a reason to remove it.
+`wd_session`, server-side sessions in `history.db`). NPM Basic Auth was
+detached from proxy host 27 on 2026-12-05 by operator decision — the app
+session login is now the single gate.
 
 ## 7. When GOWA disconnects
 
@@ -363,7 +369,7 @@ manual actions from the UI, and the daily backup is the startup backup
 
 | Symptom | Likely cause / check | Action |
 |---|---|---|
-| `wac.rizeva.my.id` unreachable | NPM down, or app down, or Basic Auth misconfigured | Check NPM first, then §3 on ther12k. Never "fix" it by removing Basic Auth |
+| `wac.rizeva.my.id` unreachable | NPM down, or app down, or the proxy host is disabled | Check NPM first, then §3 on ther12k. If the site is up but every `/api/*` call is 401, the app session is missing — log in, do not touch NPM |
 | App up but header shows **Disconnected** | GOWA session dropped | §7 — do not restart the app to fix a WhatsApp session |
 | Sync job stuck `Running` after a reboot | Lease from the crashed run | Lease expires; resume from Jobs. Do not delete the lease row by hand |
 | Backfill will not start: "no anchor" | Chat has no stored message yet | Expected: one new message in that chat unblocks it. No retry button can fix this |
@@ -382,7 +388,7 @@ Before treating this as the live deployment, every box must be true:
 - [x] Frontend built (`dist/` exists — the server serves it statically in prod and answers 503 for pages if it is absent)
 - [x] `APP_SESSION_SECRET` set to a long random value on ther12k (and in GitHub secrets if deploys inject it)
 - [x] Real server-side login implemented and verified
-- [x] NPM Basic Auth **on** for `wac.rizeva.my.id` — stays on until its removal is explicitly decided
+- [ ] NPM Basic Auth **off** since 2026-12-05 (proxy host 27, `access_list_id = 0`) — app session login is the only gate; re-attach access list 1 to restore
 - [ ] `data/` owner-only permissions; no `.env`, no `*.db`, no media in the repo (CI guard step enforces this)
 - [x] Backup run end-to-end: `VACUUM INTO` copy taken, `integrity_check` passes (restore rehearsal per §5 still to do on a copy, not on the live file)
 - [ ] GOWA disconnect drill: banner shows, jobs pause with reason, operator re-scan + resume sequence works

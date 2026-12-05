@@ -3,13 +3,17 @@
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
 unit), schema v7. Verified 2026-12-05:
 
-- NPM proxy host id 27 is behind access list 1 `wac-basic-auth`; requests
-  without credentials get `401`. The app's own session login sits behind it.
+- **No network-level access control.** NPM proxy host id 27 has
+  `access_list_id = 0` (access list 1 `wac-basic-auth` exists but is
+  detached; `auth_basic` is absent from the generated nginx config). The
+  app's own session login is the only gate. Consequence: `/` and
+  `/api/health` answer unauthenticated.
 - The served bundle is the sanitized build — no message bodies, JIDs, or
   participant names.
-- `/api/health` is reachable only behind Basic Auth and discloses
-  reachability only (no store path, row counts, or upstream URL).
+- `/api/health` discloses reachability only (no store path, row counts, or
+  upstream URL).
 - `/api/*` data routes require a session; unauthenticated calls get `401`.
+  `/api/messages` returns `404` because it is not a route.
 
 One thing is **not** done and should not be assumed live:
 
