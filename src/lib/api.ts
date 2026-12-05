@@ -172,6 +172,8 @@ export type ApiDigestMonth = {
   digest_status: 'open' | 'closed' | 'not-yet-generated' | string;
   digest_ui_label: string;
   window_id: string | null;
+  /** Window version (1 for the first build, +1 per rebuild); null if none. */
+  version: number | null;
   sections: number;
   citations: number;
   /** Section headings in order — enough for a jump list without the body. */

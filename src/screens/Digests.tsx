@@ -377,7 +377,7 @@ function ListView({
                     : `No digest has been generated for ${chatLabel} in ${period}.`}
                 </p>
                 <div className="mt-4 flex flex-wrap gap-1.5">
-                  <Badge tone="outline" className="bg-card/70">digest {hasDigest ? `v${row!.sections}` : 'not generated'}</Badge>
+                  <Badge tone="outline" className="bg-card/70">digest {hasDigest ? `v${row!.version ?? 1} · ${row!.sections} section${row!.sections === 1 ? '' : 's'}` : 'not generated'}</Badge>
                   <Badge tone="outline" className="bg-card/70">{row?.message_count ?? 0} messages</Badge>
                   <Badge tone="outline" className="bg-card/70">{tz}</Badge>
                   <Badge tone="outline" className="bg-card/70">server: {row?.digest_ui_label ?? 'Not yet generated'}</Badge>

@@ -607,6 +607,7 @@ export function createApp(config: AppConfig, db: Database) {
                       ? "Generation failed — nothing stored"
                       : "Not yet generated",
                   window_id: hasDigest ? w!.id : null,
+                  version: hasDigest ? Number(w!.version) : null,
                   sections: hasDigest ? Number(w!.section_count) : 0,
                   citations: hasDigest ? Number(w!.citation_count) : 0,
                   headings,
