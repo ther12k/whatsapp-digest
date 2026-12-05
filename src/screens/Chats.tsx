@@ -6,10 +6,13 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Download,
   FileText,
   Film,
   Image,
+  Loader2,
   Lock,
+  Mic,
   Search,
   ShieldCheck,
   Star,
@@ -24,8 +27,8 @@ import { PageHeader } from '@/components/layout/Topbar';
 import { Badge, Button, Card, CardLabel, ChatAvatar, EmptyState, Highlight, Input, ParticipantAvatar, Popover, Segmented, Select } from '@/components/ui/primitives';
 import { TimelineScrubber } from '@/components/shared/Charts';
 import { CITED, fmtBytes, kindLabel, type Message } from '@/data';
-import { MediaFileCard, MediaLightbox, canOpenMedia, mediaStateLabel } from '@/components/shared/MediaFile';
-import { objectUrlFor } from '@/lib/api';
+import { MediaFileCard, MediaLightbox, canOpenMedia, isVoiceNote, mediaStateLabel } from '@/components/shared/MediaFile';
+import { mediaFileUrl } from '@/lib/api';
 import { useLive } from '@/lib/live';
 import { TODAY, fmtDay, fmtDayShort, relDay } from '@/lib/utils';
 
@@ -54,7 +57,9 @@ export function Chats({ params }: { params: Record<string, string> }) {
   const [flashDay, setFlashDay] = useState<string | null>(null);
   const [jumpOpen, setJumpOpen] = useState(false);
   const [rosterOpen, setRosterOpen] = useState(false);
-  const [lightbox, setLightbox] = useState<Message | null>(null);
+  // Lightbox holds the message id, not the row: a fetch started inside it
+  // must update what it shows, and rows are replaced on every refresh.
+  const [lightbox, setLightbox] = useState<string | null>(null);
   const jumpRef = useRef<HTMLDivElement>(null);
   useClickOutside(jumpRef, () => setJumpOpen(false), jumpOpen);
 
@@ -464,7 +469,7 @@ export function Chats({ params }: { params: Record<string, string> }) {
 
               <div className="dot-grid min-h-0 flex-1 overflow-y-auto bg-bg/50 px-5 py-3">
                 {tab === 'media' ? (
-                  <MediaGrid msgs={filtered} onOpen={(m) => setLightbox(m)} />
+                  <MediaGrid msgs={filtered} onOpen={(m) => setLightbox(m.gid)} />
                 ) : (
                   <>
                     {(month === 'all' || month === '2026-11') && tab === 'all' && sender === 'all' && !q && (
@@ -507,7 +512,7 @@ export function Chats({ params }: { params: Record<string, string> }) {
                   {TEXT_COUNT} with text · {TOTAL.media} media attachments · {live.media?.counts.downloaded ?? 0} files stored
                 </span>
               </div>
-              {lightbox && <MediaLightbox m={lightbox} onClose={() => setLightbox(null)} />}
+              {lightbox && <MediaLightbox key={lightbox} gid={lightbox} onClose={() => setLightbox(null)} />}
             </>
           )}
 
@@ -671,36 +676,48 @@ function MessageBubble({
   );
 }
 
-/** Thumbnail for a stored media file. The bytes are behind the session,
- *  so the image is fetched with credentials and shown from an object URL;
- *  a not-stored item keeps the type icon. */
+/** Thumbnail for a stored image. A plain same-origin src carries the
+ *  session cookie, so no bytes are read in JS; a missing file falls back
+ *  to the type icon instead of a broken image. */
 function MediaThumb({ m }: { m: Message }) {
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
-    if (m.mediaType !== 'image' || !canOpenMedia(m)) {
-      setUrl(null);
-      return;
-    }
-    let revoke: (() => void) | null = null;
-    let cancelled = false;
-    objectUrlFor(`/api/media/${encodeURIComponent(m.gid)}/file`)
-      .then((r) => {
-        if (cancelled) {
-          r.revoke();
-          return;
-        }
-        revoke = r.revoke;
-        setUrl(r.url);
-      })
-      .catch(() => setUrl(null));
-    return () => {
-      cancelled = true;
-      revoke?.();
-    };
-  }, [m.gid, m.mediaType, m.mediaFetchState]);
-
-  if (url) return <img src={url} alt={m.filename} className="h-full w-full object-cover" loading="lazy" />;
+  const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [m.gid, m.mediaFetchState]);
+  if (m.mediaType === 'image' && canOpenMedia(m) && !broken) {
+    return <img src={mediaFileUrl(m.gid)} alt={m.filename} loading="lazy" onError={() => setBroken(true)} className="h-full w-full object-cover" />;
+  }
+  if (isVoiceNote(m)) return <Mic size={28} strokeWidth={1.5} />;
   return m.mediaType === 'image' ? <Image size={28} strokeWidth={1.5} /> : m.mediaType === 'video' ? <Film size={28} strokeWidth={1.5} /> : <FileText size={28} strokeWidth={1.5} />;
+}
+
+/** Start the bulk fetch. It runs on the server; the live layer polls
+ *  /api/media while it is going, so this only has to ask. */
+function FetchAllButton() {
+  const live = useLive();
+  const { toast } = useUI();
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await live.fetchMediaAll();
+      if (r.error) toast('Fetch not started', r.message ?? r.error);
+      else if (!r.started && !r.running) toast('Nothing to fetch', 'Every media file is already stored, or expired at the source.');
+    } catch (err) {
+      toast('Fetch not started', err instanceof Error ? err.message : 'Could not start the media fetch.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <button
+      type="button"
+      onClick={() => void run()}
+      disabled={busy}
+      className="inline-flex items-center gap-1.5 rounded-md border border-line bg-card px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:border-primary/40 hover:text-primary-ink disabled:opacity-60"
+    >
+      {busy ? <Loader2 size={11} className="spin" /> : <Download size={11} />}
+      Fetch {live.media?.to_fetch} file{live.media?.to_fetch === 1 ? '' : 's'}
+    </button>
+  );
 }
 
 function MediaGrid({ msgs, onOpen }: { msgs: Message[]; onOpen: (m: Message) => void }) {
@@ -718,8 +735,17 @@ function MediaGrid({ msgs, onOpen }: { msgs: Message[]; onOpen: (m: Message) => 
         <span className="text-sm font-medium text-ink">
           {msgs.length} media object{msgs.length === 1 ? '' : 's'} · {nov} Nov · {dec} Dec
         </span>
-        <span className="mono-label">
-          {stored} of {msgs.length} files stored{expired > 0 ? ` · ${expired} expired at source` : ''}
+        <span className="flex flex-wrap items-center gap-2">
+          <span className="mono-label">
+            {stored} of {msgs.length} files stored{expired > 0 ? ` · ${expired} expired at source` : ''}
+          </span>
+          {live.media?.fetch_running ? (
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-line bg-card px-2 py-1 text-[11px] font-medium text-ink-2">
+              <Loader2 size={11} className="spin" /> Fetching files…
+            </span>
+          ) : live.media && live.media.to_fetch > 0 && live.media.storage_enabled ? (
+            <FetchAllButton />
+          ) : null}
         </span>
       </div>
       {msgs.length === 0 ? (

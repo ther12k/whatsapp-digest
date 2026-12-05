@@ -314,10 +314,10 @@ export function Settings({ params }: { params: Record<string, string> }) {
                   <Lock size={10} /> enforced
                 </Badge>
               </SettingRow>
-              <SettingRow label="Store media bodies" description="Fetch media files into the local ledger and serve them behind login. When off, only metadata is kept.">
+              <SettingRow label="Store media bodies" description="Fetch media files into the local store and serve them behind login. Turning it off stops new downloads; files already stored stay on disk.">
                 <Switch checked={s.storeMediaBodies} onChange={(v) => set({ storeMediaBodies: v })} />
               </SettingRow>
-              <SettingRow label="Media fetch window" description={`Files are fetched by sync, then on demand. ${live.media ? `${live.media.counts.downloaded} stored · ${live.media.counts.pending + live.media.counts.failed} pending · ${live.media.counts.expired} expired at source` : 'No files stored yet.'}`}>
+              <SettingRow label="Media fetch window" description={`Not enforced in v1 — files are fetched by each sync and on demand. ${live.media ? `${live.media.counts.downloaded} stored · ${live.media.to_fetch} to fetch · ${live.media.counts.expired} expired at source` : 'No files stored yet.'}`}>
                 <Select value={s.mediaFetchWindow} onChange={(v) => set({ mediaFetchWindow: v })} options={MEDIA_WINDOWS} className="w-[180px]" />
               </SettingRow>
               <SettingRow label="Exports include message bodies" description="Markdown exports cite exhibits by id and hash. Off keeps bodies out of exported files.">
@@ -381,9 +381,9 @@ export function Settings({ params }: { params: Record<string, string> }) {
                 <Switch checked={s.pauseOnRateLimit} onChange={(v) => set({ pauseOnRateLimit: v })} />
               </SettingRow>
               <div className="py-4">
-                <CardLabel className="mb-2">Allowed calls (5)</CardLabel>
-                <ul className="grid grid-cols-5 gap-2">
-                  {['Status', 'Chat list', 'Messages', 'Group info', 'Participants'].map((c) => (
+                <CardLabel className="mb-2">Allowed calls (6)</CardLabel>
+                <ul className="grid grid-cols-3 gap-2">
+                  {['Status', 'Chat list', 'Messages', 'Group info', 'Participants', 'Media download'].map((c) => (
                     <li key={c} className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-2 text-xs text-ink-2">
                       <Check size={12} className="text-primary" /> {c}
                     </li>

@@ -9,16 +9,33 @@
 // is the metadata record: message_id, mime, local_path, downloaded_at,
 // fetch_state, error, bytes.
 //
-// Mapping: message id -> file on disk is authoritative in the DB. A
-// missing file with a row that says downloaded is reported as missing,
-// never silently re-created from another source.
+// States (`media.fetch_state`):
+//   downloaded — file on disk, served by GET /api/media/:id/file
+//   failed     — last attempt errored for a retryable reason; every sync
+//                and "fetch all" tries again
+//   expired    — WhatsApp refused the original (HTTP 410/403) and the
+//                gateway then timed out waiting for the phone to
+//                re-upload it. GOWA takes a fixed ~30 s to report this,
+//                so automatic runs do NOT retry it; a manual retry can
+//                still succeed once the phone is back online.
+//   (no row)   — never attempted
+// Voice notes (audio / ptt) are listed only in v1: no file, no transcription.
+//
+// Mapping: message id -> file on disk is authoritative in the DB. A row
+// that says downloaded but whose file is missing (e.g. a database
+// restored without its media directory) counts as pending again and is
+// re-fetched, never silently reported as stored.
+//
+// Timing: bulk fetching happens in a background run, because one expired
+// file costs ~30 s and the public reverse proxy drops responses after
+// 60 s. Only single-file fetches run synchronously, inside that budget.
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { AppConfig } from "./config";
 import { nowIso, opsLog, sha256Hex } from "./db";
-import { GowaClient, GowaUnavailable } from "./gowa";
+import { GowaClient, GowaMediaExpired, GowaUnavailable } from "./gowa";
+import { getSettings } from "./settings";
 
 export type MediaState = "missing" | "downloaded" | "failed" | "expired";
 
@@ -37,6 +54,41 @@ export interface MediaFile {
   bytes: Uint8Array;
   mime: string;
   filename: string;
+}
+
+export interface MediaFetchCounts {
+  attempted: number;
+  downloaded: number;
+  expired: number;
+  failed: number;
+  /** Files still without a stored copy when the run ended. */
+  remaining: number;
+  /** True when the run stopped early (gateway unreachable or budget spent). */
+  aborted: boolean;
+}
+
+export interface MediaFetchOptions {
+  limit?: number;
+  budgetMs?: number;
+}
+
+/** One bulk run may take this long in total (background / CLI). */
+const DEFAULT_BUDGET_MS = 10 * 60_000;
+/** Never spend more than this on one file, and never start a file with
+ *  less than this left — a half-attempt only records a false "failed". */
+const MAX_FILE_BUDGET_MS = 60_000;
+const MIN_FILE_BUDGET_MS = 5_000;
+
+/** Voice notes are listed only in v1: no file is fetched, nothing is
+ *  transcribed or re-hosted. */
+export function isVoiceNote(mediaType: string): boolean {
+  return mediaType === "audio" || mediaType === "ptt";
+}
+
+/** Settings → Privacy → "Store media bodies". Off means no new downloads;
+ *  files already stored stay on disk until removed by hand. */
+export function mediaStorageEnabled(db: Database): boolean {
+  return getSettings(db).storeMediaBodies !== false;
 }
 
 /** Filesystem-safe file name; keeps the extension and the message id. */
@@ -96,20 +148,21 @@ export function guessMime(mediaType: string, filename: string | null): string {
 }
 
 /** Download one message's media from GOWA and store it. Writes the
- *  `media` row either way: a failure is recorded, not swallowed. */
+ *  `media` row either way: a failure is recorded, not swallowed.
+ *  `budgetMs` covers both gateway calls for this one file. */
 export async function fetchMediaForMessage(
   db: Database,
   config: AppConfig,
   client: GowaClient,
   message: MediaRow,
-  timeoutMs = 60_000,
+  budgetMs = MAX_FILE_BUDGET_MS,
 ): Promise<MediaState> {
   const existing = mediaRowFor(db, message.message_id);
-  if (existing?.fetch_state === "downloaded" && existing.local_path && existsSync(existing.local_path)) {
+  if (existing?.fetch_state === "downloaded" && filePresent(existing)) {
     return "downloaded";
   }
   try {
-    const dl = await client.downloadMedia(message.message_id, message.chat_jid, timeoutMs);
+    const dl = await client.downloadMedia(message.message_id, message.chat_jid, budgetMs);
     const path = mediaPathFor(config, message.chat_jid, message.message_id, dl.filename, message.media_type);
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, dl.bytes);
@@ -134,10 +187,11 @@ export async function fetchMediaForMessage(
     return "downloaded";
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    // GOWA answers 410/403 when WhatsApp no longer lets it re-upload the
-    // original: the file is not recoverable through the gateway. Say so
-    // instead of retrying forever.
-    const state: MediaState = /status code 410|status code 403|timed out waiting/i.test(detail) ? "expired" : "failed";
+    // GOWA answers 410/403 when WhatsApp no longer serves the original,
+    // then waits ~30 s for the phone to re-upload it. That is a source
+    // condition, not a transient error — record it once.
+    const state: MediaState =
+      err instanceof GowaMediaExpired || /status code 410|status code 403|timed out waiting/i.test(detail) ? "expired" : "failed";
     upsertMediaRow(db, {
       messageId: message.message_id,
       mime: null,
@@ -153,6 +207,15 @@ export async function fetchMediaForMessage(
     });
     if (err instanceof GowaUnavailable && /unreachable/i.test(detail)) throw err;
     return state;
+  }
+}
+
+function filePresent(row: { local_path: string | null }): boolean {
+  if (!row.local_path) return false;
+  try {
+    return existsSync(row.local_path) && statSync(row.local_path).isFile();
+  } catch {
+    return false;
   }
 }
 
@@ -185,6 +248,208 @@ function upsertMediaRow(
   );
 }
 
+type PendingMediaRow = Pick<MediaRow, "message_id" | "chat_jid" | "media_type" | "filename" | "file_length"> & {
+  fetch_state: string | null;
+  local_path: string | null;
+};
+
+/**
+ * Media messages that still need a stored file: never attempted, failed,
+ * or marked downloaded while the file is gone. Voice notes are excluded
+ * (listed only), and `expired` is excluded because retrying it costs a
+ * fixed ~30 s at the gateway and is a manual action.
+ */
+export function pendingMediaRows(db: Database, limit?: number): PendingMediaRow[] {
+  const rows = db
+    .query(
+      `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length,
+              md.fetch_state, md.local_path
+       FROM messages m LEFT JOIN media md ON md.message_id = m.id
+       WHERE m.media_type != '' AND m.media_type NOT IN ('audio', 'ptt')
+         AND (md.fetch_state IS NULL OR md.fetch_state != 'expired')
+       ORDER BY m.timestamp ASC, m.id ASC`,
+    )
+    .all() as PendingMediaRow[];
+  const pending = rows.filter((row) => !(row.fetch_state === "downloaded" && filePresent(row)));
+  return limit !== undefined ? pending.slice(0, Math.max(0, limit)) : pending;
+}
+
+export function countPendingMedia(db: Database): number {
+  return pendingMediaRows(db).length;
+}
+
+/** Fetch every pending media file, oldest first, inside `budgetMs`. */
+export async function fetchPendingMedia(
+  db: Database,
+  config: AppConfig,
+  client: GowaClient,
+  opts: MediaFetchOptions = {},
+): Promise<MediaFetchCounts> {
+  const counts: MediaFetchCounts = { attempted: 0, downloaded: 0, expired: 0, failed: 0, remaining: 0, aborted: false };
+  if (!mediaStorageEnabled(db)) {
+    counts.remaining = countPendingMedia(db);
+    return counts;
+  }
+  const budgetMs = opts.budgetMs ?? DEFAULT_BUDGET_MS;
+  const startedAt = Date.now();
+  for (const row of pendingMediaRows(db, opts.limit)) {
+    const remainingMs = budgetMs - (Date.now() - startedAt);
+    if (remainingMs < MIN_FILE_BUDGET_MS) {
+      counts.aborted = true;
+      break;
+    }
+    counts.attempted += 1;
+    try {
+      const state = await fetchMediaForMessage(
+        db,
+        config,
+        client,
+        {
+          message_id: row.message_id,
+          chat_jid: row.chat_jid,
+          media_type: row.media_type,
+          filename: row.filename,
+          file_length: row.file_length,
+          local_path: row.local_path,
+          fetch_state: row.fetch_state,
+          error: null,
+        },
+        Math.min(remainingMs, MAX_FILE_BUDGET_MS),
+      );
+      if (state === "downloaded") counts.downloaded += 1;
+      else if (state === "expired") counts.expired += 1;
+      else counts.failed += 1;
+    } catch (err) {
+      // The gateway went away mid-run: the row already records the
+      // failure. Stop instead of hammering a dead source; the next run
+      // resumes from what is still pending.
+      counts.failed += 1;
+      counts.aborted = true;
+      opsLog(db, "sync_media_failed", {
+        chatJid: row.chat_jid,
+        level: "warn",
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      break;
+    }
+  }
+  counts.remaining = countPendingMedia(db);
+  return counts;
+}
+
+export type SingleFetchState = MediaState | "skipped" | "not_found";
+
+/** Fetch exactly one message's media, synchronously. Unlike the bulk run
+ *  this WILL retry an `expired` file when the user asks for it — the
+ *  phone may be back online. */
+export async function fetchOneMedia(
+  db: Database,
+  config: AppConfig,
+  client: GowaClient,
+  messageId: string,
+  budgetMs = 50_000,
+): Promise<{ state: SingleFetchState; error: string | null; counts: MediaFetchCounts }> {
+  const zero: MediaFetchCounts = { attempted: 0, downloaded: 0, expired: 0, failed: 0, remaining: 0, aborted: false };
+  const finish = (state: SingleFetchState, error: string | null = null) => ({
+    state,
+    error,
+    counts: { ...zero, remaining: countPendingMedia(db) },
+  });
+  const row = db
+    .query(
+      `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length,
+              md.fetch_state, md.local_path, md.error
+       FROM messages m LEFT JOIN media md ON md.message_id = m.id
+       WHERE m.id = ? AND m.media_type != ''`,
+    )
+    .get(messageId) as (PendingMediaRow & { error: string | null }) | undefined;
+  if (!row) return finish("not_found");
+  if (isVoiceNote(row.media_type)) return finish("skipped");
+  if (!mediaStorageEnabled(db)) return finish("skipped");
+  if (row.fetch_state === "downloaded" && filePresent(row)) return finish("downloaded");
+  const state = await fetchMediaForMessage(
+    db,
+    config,
+    client,
+    {
+      message_id: row.message_id,
+      chat_jid: row.chat_jid,
+      media_type: row.media_type,
+      filename: row.filename,
+      file_length: row.file_length,
+      local_path: row.local_path,
+      fetch_state: row.fetch_state,
+      error: row.error,
+    },
+    budgetMs,
+  );
+  const stored = mediaRowFor(db, messageId);
+  const counts: MediaFetchCounts = {
+    ...zero,
+    attempted: 1,
+    remaining: countPendingMedia(db),
+    downloaded: state === "downloaded" ? 1 : 0,
+    expired: state === "expired" ? 1 : 0,
+    failed: state === "failed" ? 1 : 0,
+  };
+  return { state, error: stored?.error ?? null, counts };
+}
+
+// ---------------------------------------------------------------------------
+// Background run
+//
+// One run per process. The CLI sync (a separate process, if a scheduler is
+// ever approved) fetches in its own foreground pass; two processes racing
+// on the same file write identical bytes to the same path, so the worst
+// case is duplicated work, never a corrupt file.
+// ---------------------------------------------------------------------------
+
+let background: { startedAt: string } | null = null;
+
+export function mediaFetchRunning(): boolean {
+  return background !== null;
+}
+
+/** Start a bulk fetch in the background and return at once. No-op when a
+ *  run is already going or nothing is pending. */
+export function startMediaFetch(
+  db: Database,
+  config: AppConfig,
+  client: GowaClient,
+): { started: boolean; running: boolean; pending: number } {
+  if (background) {
+    return { started: false, running: true, pending: countPendingMedia(db) };
+  }
+  if (!mediaStorageEnabled(db)) {
+    return { started: false, running: false, pending: 0 };
+  }
+  const pending = countPendingMedia(db);
+  if (pending === 0) {
+    return { started: false, running: false, pending: 0 };
+  }
+  background = { startedAt: nowIso() };
+  opsLog(db, "media_fetch_started", { detail: JSON.stringify({ pending }) });
+  void runInBackground(db, config, client);
+  return { started: true, running: true, pending };
+}
+
+async function runInBackground(db: Database, config: AppConfig, client: GowaClient): Promise<void> {
+  try {
+    const result = await fetchPendingMedia(db, config, client);
+    opsLog(db, "media_fetch_finished", {
+      level: result.failed > 0 ? "warn" : "info",
+      detail: JSON.stringify(result),
+    });
+  } catch (err) {
+    opsLog(db, "media_fetch_failed", {
+      level: "error",
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    background = null;
+  }
+}
+
 export function mediaRowFor(db: Database, messageId: string): (MediaRow & { mime: string | null; bytes: number }) | null {
   const row = db
     .query(
@@ -208,26 +473,11 @@ export function readMediaFile(
   if (!row || !row.local_path) return null;
   const root = mediaRoot(config);
   const resolved = row.local_path;
-  if (!resolved.startsWith(root + "/") || !existsSync(resolved) || !statSync(resolved).isFile()) return null;
+  if (!resolved.startsWith(root + "/") || !filePresent({ local_path: resolved })) return null;
   const bytes = readFileSync(resolved);
   return {
     bytes: new Uint8Array(bytes),
     mime: row.mime ?? sniffMime(bytes) ?? guessMime(row.media_type, row.filename),
     filename: row.filename ?? `${messageId}`,
   };
-}
-
-/** Best-effort cleanup used when a stored file no longer matches its row. */
-export function dropMediaFile(path: string | null): void {
-  if (!path) return;
-  try {
-    if (existsSync(path)) unlinkSync(path);
-  } catch {
-    // Cleanup only; a leftover file is harmless.
-  }
-}
-
-/** Small stable id used for the hashed chat directory (tests). */
-export function mediaDirForChat(config: Pick<AppConfig, "dbPath">, chatJid: string): string {
-  return join(mediaRoot(config), createHash("sha256").update(chatJid, "utf8").digest("hex").slice(0, 32));
 }

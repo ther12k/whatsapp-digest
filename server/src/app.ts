@@ -9,7 +9,8 @@
 //            GET  /api/search
 //            GET  /api/digests
 //            GET  /api/jobs
-//            GET  /api/media, POST /api/media/fetch
+//            GET  /api/media, POST /api/media/fetch          (background)
+//            POST /api/media/:id/fetch                           (one file)
 //            GET  /api/media/:id/file            (inline or ?download=1)
 //            POST /api/sync/run
 //            POST /api/backup
@@ -55,11 +56,21 @@ import {
   buildMarkdownExport,
   fetchChatMessages,
   fetchMonthMessages,
+  maskChatName,
   parseMonthParam,
 } from "./export";
 import { getSettings, putSettings } from "./settings";
 import { GowaClient } from "./gowa";
-import { fetchMediaForMessage, mediaRowFor, readMediaFile } from "./media";
+import {
+  countPendingMedia,
+  fetchOneMedia,
+  isVoiceNote,
+  mediaFetchRunning,
+  mediaRowFor,
+  mediaStorageEnabled,
+  readMediaFile,
+  startMediaFetch,
+} from "./media";
 import { runSync } from "./sync";
 
 export interface AppContext {
@@ -97,6 +108,14 @@ function currentSession(ctx: Ctx, config: AppConfig, db: Database): Session | nu
   const token = parseSessionCookie(raw, config.sessionSecret);
   if (!token) return null;
   return getSession(db, token);
+}
+
+/** Content-Disposition with an ASCII fallback and the RFC 5987 encoded
+ *  form, so a non-ASCII file name survives and no header can be injected. */
+function contentDisposition(kind: "inline" | "attachment", filename: string): string {
+  const ascii = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  const encoded = encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
 function unauthenticatedResponse(): Response {
@@ -561,6 +580,8 @@ export function createApp(config: AppConfig, db: Database) {
           })
 
           // ---- media: stored files, served only behind this guard ----
+          // There is no public media URL: every route here needs the session,
+          // and the browser sends the cookie because it is a same-origin call.
           .get("/api/media", () => {
             const rows = db
               .query(
@@ -594,10 +615,17 @@ export function createApp(config: AppConfig, db: Database) {
                 bytes: (r.bytes as number | null) || 0,
                 mime: r.mime,
                 error: r.error,
+                voice_note: isVoiceNote(String(r.media_type)),
                 can_open: r.fetch_state === "downloaded",
                 file_url: r.fetch_state === "downloaded" ? `/api/media/${encodeURIComponent(String(r.message_id))}/file` : null,
               })),
               counts,
+              // Files a sync or "fetch all" will still try: never attempted
+              // or failed. Expired files wait for a manual retry.
+              to_fetch: countPendingMedia(db),
+              storage_enabled: mediaStorageEnabled(db),
+              // True while a background bulk fetch is running in this process.
+              fetch_running: mediaFetchRunning(),
             };
           })
 
@@ -609,12 +637,10 @@ export function createApp(config: AppConfig, db: Database) {
                 { status: 404 },
               );
             }
-            const disposition = query.download === "1" ? "attachment" : "inline";
-            const safeName = file.filename.replace(/["\\\r\n]/g, "_");
             return new Response(file.bytes, {
               headers: {
                 "content-type": file.mime,
-                "content-disposition": `${disposition}; filename="${safeName}"`,
+                "content-disposition": contentDisposition(query.download === "1" ? "attachment" : "inline", file.filename),
                 "content-length": String(file.bytes.byteLength),
                 // Private reader data: no shared caches, no sniffing.
                 "cache-control": "private, max-age=300",
@@ -623,42 +649,53 @@ export function createApp(config: AppConfig, db: Database) {
             });
           })
 
-          .post("/api/media/fetch", async () => {
-            // Download any media message that has no stored file yet.
-            // Same path the sync uses; nothing here reaches WhatsApp by
-            // another route.
-            const pending = db
-              .query(
-                `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length
-                 FROM messages m LEFT JOIN media md ON md.message_id = m.id
-                 WHERE m.media_type != '' AND m.media_type != 'audio'
-                   AND (md.message_id IS NULL OR md.fetch_state NOT IN ('downloaded', 'expired'))
-                 ORDER BY m.timestamp ASC LIMIT 20`,
-              )
-              .all() as { message_id: string; chat_jid: string; media_type: string; filename: string | null; file_length: number | null }[];
-            const result = { attempted: 0, downloaded: 0, expired: 0, failed: 0 };
-            for (const row of pending) {
-              result.attempted += 1;
-              const state = await fetchMediaForMessage(db, config, gowa, {
-                message_id: row.message_id,
-                chat_jid: row.chat_jid,
-                media_type: row.media_type,
-                filename: row.filename,
-                file_length: row.file_length,
-                local_path: null,
-                fetch_state: null,
-                error: null,
-              });
-              if (state === "downloaded") result.downloaded += 1;
-              else if (state === "expired") result.expired += 1;
-              else result.failed += 1;
+          .post("/api/media/fetch", () => {
+            // Start the bulk fetch in the background and return at once.
+            // One source-expired file makes the gateway wait a fixed ~30 s,
+            // so a synchronous bulk fetch could outlive the proxy read
+            // timeout. The browser follows progress through GET /api/media.
+            if (!mediaStorageEnabled(db)) {
+              return Response.json(
+                {
+                  error: "media_storage_disabled",
+                  message: "Media storage is off (Settings → Privacy → Store media bodies). Turn it on to fetch files.",
+                },
+                { status: 409 },
+              );
             }
-            return { ok: true, ...result };
+            const started = startMediaFetch(db, config, gowa);
+            opsLog(db, "media_fetch_requested", { detail: JSON.stringify(started) });
+            return { ok: true, ...started, fetch_running: mediaFetchRunning() };
+          })
+
+          .post("/api/media/:id/fetch", async ({ params }) => {
+            // One file, synchronously: bounded to fit inside the reverse-proxy
+            // read timeout even when the gateway needs its ~30 s to answer.
+            const result = await fetchOneMedia(db, config, gowa, params.id);
+            if (result.state === "not_found") {
+              return Response.json({ error: "not_found", message: "Unknown media message." }, { status: 404 });
+            }
+            if (result.state === "skipped") {
+              const row = mediaRowFor(db, params.id);
+              const voiceNote = row ? isVoiceNote(row.media_type) : false;
+              return Response.json(
+                {
+                  error: "media_fetch_skipped",
+                  message: voiceNote
+                    ? "Voice notes are listed only in v1 — no file is fetched and nothing is transcribed."
+                    : "Media storage is off (Settings → Privacy → Store media bodies). Turn it on to fetch files.",
+                  state: result.state,
+                },
+                { status: 409 },
+              );
+            }
+            return { ok: result.state === "downloaded", ...result, fetch_running: mediaFetchRunning() };
           })
 
           .get("/api/media/:id", ({ params }) => {
             const row = mediaRowFor(db, params.id);
             if (!row) return Response.json({ error: "not_found", message: "Unknown media message." }, { status: 404 });
+            const mime = (row as unknown as { mime: string | null }).mime;
             return {
               message_id: row.message_id,
               media_type: row.media_type,
@@ -666,7 +703,8 @@ export function createApp(config: AppConfig, db: Database) {
               file_length: row.file_length,
               fetch_state: row.fetch_state ?? "missing",
               error: row.error,
-              mime: (row as unknown as { mime: string | null }).mime,
+              mime,
+              voice_note: isVoiceNote(row.media_type),
               can_open: row.fetch_state === "downloaded",
               file_url: row.fetch_state === "downloaded" ? `/api/media/${encodeURIComponent(row.message_id)}/file` : null,
             };
@@ -685,7 +723,10 @@ export function createApp(config: AppConfig, db: Database) {
           })
 
           .post("/api/sync/run", async () => {
-            const result = await runSync(db, config);
+            // Messages are fetched synchronously; media files continue in a
+            // background run (see media.ts) so this response stays inside
+            // the reverse-proxy read timeout.
+            const result = await runSync(db, config, undefined, { media: "background" });
             if (!result.ok && (result.error === "source_unavailable" || result.error === "source_disconnected")) {
               return Response.json(
                 {
@@ -707,7 +748,7 @@ export function createApp(config: AppConfig, db: Database) {
               return {
                 ok: true,
                 ...result,
-                note: "Database only. Media files are not inside the .db — restore the matching data/media/ copy alongside it (see README).",
+                note: "This response describes the database copy. Media files are not inside the .db: the same run copies them next to the .db in the server backup directory (mediaPath), which a browser download of the .db does not include.",
               };
             },
             { body: t.Optional(t.Object({ reason: t.Optional(t.String()) })) },
@@ -737,23 +778,30 @@ export function createApp(config: AppConfig, db: Database) {
             if (!chat) return Response.json({ error: "not_found", message: "Unknown chat." }, { status: 404 });
             const format = query.format === "md" ? "md" : "json";
             const messages = fetchChatMessages(db, params.jid);
-            const scope = { type: "chat" as const, chat_jid_hash: sha256Hex(chat.jid), chat_name: chat.name };
+            // A direct chat's display name can be the raw phone number:
+            // mask it everywhere it would be printed — scope, title, filename.
+            const chatName = maskChatName(chat.name);
+            const scope = {
+              type: "chat" as const,
+              chat_jid_hash: sha256Hex(chat.jid),
+              chat_name: chatName.value,
+              chat_name_masked: chatName.masked,
+            };
+            const downloadName = `chat-${encodeURIComponent(chatName.value.replace(/\s+/g, "-"))}`;
             opsLog(db, "export_chat", {
               chatJid: chat.jid,
-              detail: JSON.stringify({ format, message_count: messages.length }),
+              detail: JSON.stringify({ format, message_count: messages.length, chat_name_masked: chatName.masked }),
             });
             if (format === "md") {
               return new Response(buildMarkdownExport(scope, messages), {
                 headers: {
                   "content-type": "text/markdown; charset=utf-8",
-                  "content-disposition": `attachment; filename="chat-${encodeURIComponent(chat.name.replace(/\s+/g, "-"))}.md"`,
+                  "content-disposition": `attachment; filename="${downloadName}.md"`,
                 },
               });
             }
             return Response.json(buildJsonExport(scope, messages), {
-              headers: {
-                "content-disposition": `attachment; filename="chat-${encodeURIComponent(chat.name.replace(/\s+/g, "-"))}.json"`,
-              },
+              headers: { "content-disposition": `attachment; filename="${downloadName}.json"` },
             });
           })
 

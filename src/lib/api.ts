@@ -94,13 +94,45 @@ export type ApiMediaItem = {
   bytes: number;
   mime: string | null;
   error: string | null;
+  /** Voice notes are listed only in v1 — no file, no transcription. */
+  voice_note: boolean;
   can_open: boolean;
   file_url: string | null;
 };
 
 export type ApiMediaList = {
   items: ApiMediaItem[];
+  /** By stored row state. `pending` = never attempted. */
   counts: { downloaded: number; expired: number; failed: number; pending: number };
+  /** Files a sync or "fetch all" will still try (never attempted + failed). */
+  to_fetch: number;
+  /** Settings → Privacy → "Store media bodies". */
+  storage_enabled: boolean;
+  /** True while a background bulk fetch is running on the server. */
+  fetch_running: boolean;
+};
+
+export type ApiMediaFetchAll = {
+  ok: boolean;
+  started: boolean;
+  running: boolean;
+  pending: number;
+  fetch_running: boolean;
+  error?: string;
+  message?: string;
+};
+
+export type ApiMediaFetchOne = {
+  ok: boolean;
+  state: 'downloaded' | 'expired' | 'failed' | 'missing' | 'skipped';
+  error: string | null;
+  attempted: number;
+  remaining: number;
+  downloaded: number;
+  expired: number;
+  failed: number;
+  fetch_running: boolean;
+  message?: string;
 };
 
 export type ApiChatDetail = {
@@ -267,25 +299,19 @@ export const api = {
       body: JSON.stringify({ starred }),
     }),
   media: () => apiFetch<ApiMediaList>('/api/media'),
-  mediaFetch: () => apiFetch<{ ok: boolean; attempted: number; downloaded: number; expired: number; failed: number }>(
-    '/api/media/fetch',
-    { method: 'POST', body: '{}' },
-  ),
-  /** Save one stored media file. Authenticated fetch + blob, same as exports. */
-  downloadMedia: (id: string, fallbackName: string) =>
-    downloadFile(`/api/media/${encodeURIComponent(id)}/file?download=1`, fallbackName),
-  /** Open one stored media file inline in a new tab (image / video / pdf). */
-  mediaObjectUrl: (id: string) => objectUrlFor(`/api/media/${encodeURIComponent(id)}/file`),
+  /** Start the bulk fetch; it runs on the server and this returns at once. */
+  mediaFetchAll: () => apiFetch<ApiMediaFetchAll>('/api/media/fetch', { method: 'POST', body: '{}' }),
+  /** Fetch one file synchronously (bounded server-side to fit the proxy timeout). */
+  mediaFetchOne: (id: string) =>
+    apiFetch<ApiMediaFetchOne>(`/api/media/${encodeURIComponent(id)}/fetch`, { method: 'POST', body: '{}' }),
 };
 
-/** Fetch an authenticated file and hand back an object URL the browser
- *  can render. The URL carries the session, so a plain <img src> cannot. */
-export async function objectUrlFor(path: string): Promise<{ url: string; revoke: () => void }> {
-  const res = await fetch(path, { credentials: 'include' });
-  if (!res.ok) {
-    throw new ApiError(res.status, res.status === 401 ? 'Login required.' : `File unavailable (${res.status})`);
-  }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  return { url, revoke: () => URL.revokeObjectURL(url) };
+/**
+ * URL of a stored media file. It is a same-origin API route, so the
+ * browser attaches the session cookie by itself — <img src>, <video src>,
+ * window.open and an <a download> all work without reading the bytes in JS.
+ * Without a session the server answers 401, so the URL is not shareable.
+ */
+export function mediaFileUrl(messageId: string, download = false): string {
+  return `/api/media/${encodeURIComponent(messageId)}/file${download ? '?download=1' : ''}`;
 }

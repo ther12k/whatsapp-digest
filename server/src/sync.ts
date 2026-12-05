@@ -25,7 +25,7 @@ import type { Database } from "bun:sqlite";
 import type { AppConfig } from "./config";
 import { newId, nowIso, opsLog } from "./db";
 import { GowaClient, GowaUnavailable } from "./gowa";
-import { fetchMediaForMessage, type MediaState } from "./media";
+import { countPendingMedia, fetchPendingMedia, pendingMediaRows, startMediaFetch, type MediaFetchCounts } from "./media";
 
 export interface SyncChatResult {
   chatJid: string;
@@ -44,8 +44,24 @@ export interface SyncResult {
   chats: SyncChatResult[];
   totalFetched: number;
   totalInserted: number;
-  media: { downloaded: number; expired: number; failed: number; skipped: number };
+  media: MediaFetchCounts & {
+    /** Voice notes in the store — listed only in v1, never fetched. */
+    voice_notes: number;
+    /** True when the bulk file fetch continues in the background after
+     *  this response (the API path). Counts are then still zero. */
+    background: boolean;
+  };
   finishedAt: string;
+}
+
+export type SyncMediaMode = "foreground" | "background";
+
+export interface SyncOptions {
+  /** `foreground` (CLI) fetches every missing file before returning.
+   *  `background` (API) starts the fetch and returns at once, because one
+   *  source-expired file costs the gateway a fixed ~30 s — longer than the
+   *  reverse-proxy read timeout. */
+  media?: SyncMediaMode;
 }
 
 const SYNC_LEASE_SCOPE = "sync:all";
@@ -84,7 +100,12 @@ function failJob(db: Database, jobId: string, status: string, errorCode: string,
   ).run(status, errorCode, detail, nowIso(), jobId);
 }
 
-export async function runSync(db: Database, config: AppConfig, gowa?: GowaClient): Promise<SyncResult> {
+export async function runSync(
+  db: Database,
+  config: AppConfig,
+  gowa?: GowaClient,
+  opts: SyncOptions = {},
+): Promise<SyncResult> {
   const client = gowa ?? new GowaClient(config);
   const jobId = newId();
   db.query(
@@ -96,7 +117,9 @@ export async function runSync(db: Database, config: AppConfig, gowa?: GowaClient
   const finish = (result: Omit<SyncResult, "jobId" | "finishedAt" | "media"> & Partial<Pick<SyncResult, "media">>): SyncResult => ({
     jobId,
     finishedAt: nowIso(),
-    media: result.media ?? { downloaded: 0, expired: 0, failed: 0, skipped: 0 },
+    media: result.media ?? {
+      attempted: 0, downloaded: 0, expired: 0, failed: 0, remaining: 0, aborted: false, voice_notes: 0, background: false,
+    },
     ...result,
   });
 
@@ -269,55 +292,26 @@ export async function runSync(db: Database, config: AppConfig, gowa?: GowaClient
     //    hold yet. Runs after message rows exist so a media row always
     //    has its message to point at. A failure (or a source-expired
     //    file) is recorded on the media row; it never fails the sync.
-    //    Files already stored, and files the source already refused
-    //    (fetch_state = expired), are not re-fetched on every run.
-    const media = { downloaded: 0, expired: 0, failed: 0, skipped: 0 };
-    const pending = db
-      .query(
-        `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length
-         FROM messages m LEFT JOIN media md ON md.message_id = m.id
-         WHERE m.media_type != ''
-           AND m.media_type != 'audio'
-           AND (md.message_id IS NULL OR md.fetch_state NOT IN ('downloaded', 'expired'))
-         ORDER BY m.timestamp ASC`,
-      )
-      .all() as { message_id: string; chat_jid: string; media_type: string; filename: string | null; file_length: number | null }[];
-    for (const row of pending) {
-      try {
-        const state: MediaState = await fetchMediaForMessage(db, config, client, {
-          message_id: row.message_id,
-          chat_jid: row.chat_jid,
-          media_type: row.media_type,
-          filename: row.filename,
-          file_length: row.file_length,
-          local_path: null,
-          fetch_state: null,
-          error: null,
-        });
-        if (state === "downloaded") media.downloaded += 1;
-        else if (state === "expired") media.expired += 1;
-        else media.failed += 1;
-      } catch (err) {
-        // GOWA went away mid-run: record nothing more, keep what is stored.
-        media.failed += 1;
-        opsLog(db, "sync_media_failed", {
-          jobId,
-          chatJid: row.chat_jid,
-          level: "warn",
-          detail: err instanceof Error ? err.message : String(err),
-        });
-        break;
-      }
-    }
-    // Audio/voice notes are listed only in v1 — no transcription, no file.
-    media.skipped = (
-      db
-        .query(
-          `SELECT COUNT(*) AS c FROM messages m LEFT JOIN media md ON md.message_id = m.id
-           WHERE m.media_type = 'audio' AND md.message_id IS NULL`,
-        )
-        .get() as { c: number }
+    //    Foreground (CLI) waits for every file. Background (API) starts
+    //    the fetch and returns: one source-expired file costs the gateway
+    //    a fixed ~30 s, longer than the reverse-proxy read timeout, so a
+    //    synchronous media step could turn a healthy sync into a 504.
+    const voiceNotes = (
+      db.query("SELECT COUNT(*) AS c FROM messages WHERE media_type IN ('audio', 'ptt')").get() as { c: number }
     ).c;
+    const pendingBefore = pendingMediaRows(db).length;
+    let media: SyncResult["media"];
+    if ((opts.media ?? "foreground") === "background") {
+      const started = startMediaFetch(db, config, client);
+      media = {
+        attempted: 0, downloaded: 0, expired: 0, failed: 0,
+        remaining: started.started ? pendingBefore : countPendingMedia(db),
+        aborted: false, voice_notes: voiceNotes, background: started.started,
+      };
+    } else {
+      const fetched = await fetchPendingMedia(db, config, client);
+      media = { ...fetched, voice_notes: voiceNotes, background: false };
+    }
 
     // 6. Inventory snapshot (design §2.4) + job success.
     for (const r of results) {

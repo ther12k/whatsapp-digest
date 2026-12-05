@@ -23,8 +23,9 @@ second live copy anywhere:
   `localStorage` settings copy is retired. (Theme + accent stay
   device-local in `localStorage`: a pre-login display preference, not
   workspace data or policy.)
-- **Media files** stay on disk (`server/data/media/`); only their
-  metadata (filename, type, size) is in the DB.
+- **Media files** stay on disk (`server/data/media/`), never inside the
+  `.db`; the `media` table holds their state (`fetch_state`, `bytes`,
+  `mime`, `local_path`, `error`). They are served only behind the session.
 - **Dev copies are dev-only:** if using a copy of a history store for local
   development, never open or modify the live file in place. Tests use an
   isolated temporary database with synthetic data.
@@ -162,8 +163,8 @@ approved (exit 0 = ok, 1 = GOWA unavailable/disconnected, 2 = other failure).
   manual QR re-scan on the gateway outside this app; the next run resumes from
   the stored checkpoint. A month is never auto-closed by sync.
 - Backfill of older history (`POST /chat/:jid/history`) is **not** used:
-  it is outside the design's §3.3 allowlist (5 reads only), so sync pulls
-  only what `GET /chat/:jid/messages` returns. Older history already in
+  it is outside the read allowlist (six reads — see "Stack"), so sync
+  pulls only what `GET /chat/:jid/messages` returns. Older history already in
   the store stays untouched.
 
 ### Backup
@@ -171,9 +172,13 @@ approved (exit 0 = ok, 1 = GOWA unavailable/disconnected, 2 = other failure).
 `POST /api/backup` (authed) or `bun run src/backup-cli.ts [reason]`
 takes a dated copy via `VACUUM INTO` (a consistent copy, not a raw WAL
 file copy) into `server/backups/`, named
-`digest-YYYY-MM-DD-HHMMSS-<reason>.db`. The run records media file count
-and size in `ops_log`. **Database only:** media files are not inside the
-`.db` — copy `server/data/media/` alongside it for a full restore.
+`digest-YYYY-MM-DD-HHMMSS-<reason>.db`. Media files are not inside the
+`.db`, and for a file WhatsApp no longer serves they are the only copy
+that will ever exist — so the same run copies the media tree next to the
+database as `digest-…-media/` (returned as `mediaPath`, recorded in
+`ops_log`). Restore both together: the `.db` alone cannot recover a media
+file. `GET /api/export/backup` still downloads only the `.db`; the media
+copy stays in `BACKUP_DIR` on the server.
 Backups are also taken automatically before migrations on a non-empty
 database and (by design) before closing a month. The server also takes a
 backup on start if none exists for today yet (`daily-startup` reason) —
@@ -205,8 +210,10 @@ body in every JSON/Markdown export):
 not `auth_settings`, `sessions`, `login_attempts`, or environment variables.
 The masking rules above are not guaranteed to catch every credential or
 sensitive detail in message content. Sender and chat JIDs are replaced with
-SHA-256 hashes; these are pseudonyms, not anonymization. Review exports
-before sharing. The database backup download is a complete database copy,
+SHA-256 hashes; these are pseudonyms, not anonymization. A `sender_name`
+or chat name that is itself a bare phone number is hashed too and flagged
+(`sender_name_masked` / `chat_name_masked`). Review exports before
+sharing. The database backup download is a complete database copy,
 including message and authentication data, and must be protected accordingly.
 
 ### Tests
@@ -271,9 +278,14 @@ backup/download; a daily cron still needs operator approval.**
 - **Media files** are pulled from GOWA by sync (and by
   `POST /api/media/fetch`) into `<DB dir>/media/<chat sha256>/`, recorded
   in the `media` table with `fetch_state`, and served only behind the
-  session. A file WhatsApp no longer lets GOWA re-upload (410/403) is
-  recorded as `expired` and not retried forever. Voice notes are listed
-  only — no transcription in v1.
+  session at `GET /api/media/:id/file` (`?download=1` for attachment).
+  Bulk fetching runs in the background and the UI polls `/api/media`:
+  one source-expired file costs the gateway a fixed ~30 s, which would
+  otherwise outlive the reverse proxy's 60 s read timeout. A file WhatsApp
+  no longer lets GOWA re-upload (410/403) is recorded as `expired` and
+  skipped by bulk runs; a single-file fetch can retry it. Turning
+  Settings → Privacy → "Store media bodies" off blocks new downloads.
+  Voice notes are listed only — no transcription in v1.
 - Storage: **SQLite first, one file, WAL mode** (`server/data/history.db`,
   via `DB_PATH` — a copy of the live gowa-history store, never opened in
   place) — **Turso / libSQL-ready later, NOT PGlite.** Same schema,

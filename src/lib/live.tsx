@@ -16,7 +16,19 @@
 // - media: the DB `media` table is EMPTY (0 rows). Media metadata (filename,
 //   type, size) lives on the message rows themselves; no file is stored.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, ApiError, type ApiChat, type ApiDigests, type ApiJobs, type ApiMediaList, type ApiMessage, type ApiSchema, type Health } from './api';
+import {
+  api,
+  ApiError,
+  type ApiChat,
+  type ApiDigests,
+  type ApiJobs,
+  type ApiMediaFetchAll,
+  type ApiMediaFetchOne,
+  type ApiMediaList,
+  type ApiMessage,
+  type ApiSchema,
+  type Health,
+} from './api';
 import type { Chat } from '@/data/chats';
 import type { Message } from '@/data/messages';
 import type { Participant } from '@/data/participants';
@@ -124,6 +136,10 @@ type LiveValue = {
   starred: Set<string>;
   /** Stored media files: per-message state and totals from /api/media. */
   media: ApiMediaList | null;
+  /** Start the bulk media fetch. It runs on the server; this returns at once. */
+  fetchMediaAll: () => Promise<ApiMediaFetchAll>;
+  /** Fetch one media file (synchronous, bounded) and refresh its row. */
+  fetchMediaOne: (gid: string) => Promise<ApiMediaFetchOne>;
   toggleStar: (gid: string) => Promise<void>;
   searchApi: (q: string, opts?: { chat?: string; type?: string }) => Promise<{ messages: Message[]; sections: Record<string, unknown>[]; total: number }>;
   syncing: boolean;
@@ -174,10 +190,11 @@ function coverageEvents(messages: Message[]): LogEvent[] {
   ];
   for (const [day, list] of [...mediaByDay.entries()].sort((a, b) => b[0].localeCompare(a[0]))) {
     const kinds = [...new Set(list.map((m) => m.mediaType))].join(' + ');
+    const stored = list.filter((m) => m.mediaFetchState === 'downloaded').length;
     events.push({
       id: `cov-media-${day}`, day, time: list[0].time,
       title: `${list.length} ${kinds} recorded`,
-      detail: `${list[0].senderName} · ${day} · media attachments, metadata only.`, kind: 'media',
+      detail: `${list[0].senderName} · ${day} · media attachments · ${stored} of ${list.length} files stored.`, kind: 'media',
     });
   }
   const novFirst = sorted.find((m) => m.month === '2026-11');
@@ -382,6 +399,66 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const fetchMediaAll = useCallback(async () => {
+    const res = await api.mediaFetchAll();
+    // The run is on the server. Follow it here until it reports done, then
+    // refresh once: message rows carry each file's state, so the reader, the
+    // grid and the lightbox all need the reload. Polling from this call (not
+    // only from the effect below) means a run that finishes in under one
+    // interval still updates the UI — that is the normal case for a few files.
+    setMedia(await api.media());
+    if (res.running || res.started) {
+      for (let i = 0; i < 240; i++) {
+        await new Promise((r) => window.setTimeout(r, 1000));
+        const listed = await api.media();
+        setMedia(listed);
+        if (!listed.fetch_running) break;
+      }
+    }
+    await loadAll();
+    return res;
+  }, [loadAll]);
+
+  const fetchMediaOne = useCallback(
+    async (gid: string) => {
+      const res = await api.mediaFetchOne(gid);
+      setMedia(await api.media());
+      // One row changed; the reader and the lightbox read mediaFetchState off
+      // the message rows, so those need a refresh too.
+      await loadAll();
+      return res;
+    },
+    [loadAll],
+  );
+
+  // While a bulk fetch runs on the server, follow its progress and refresh
+  // the message rows (which carry each file's state) once it ends.
+  const fetchRunning = media?.fetch_running === true;
+  useEffect(() => {
+    if (!fetchRunning) return;
+    let cancelled = false;
+    let inFlight = false;
+    const tick = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const res = await api.media();
+        if (cancelled) return;
+        setMedia(res);
+        if (!res.fetch_running) await loadAll();
+      } catch {
+        // Transient — keep polling until the run reports that it is done.
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(() => void tick(), 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [fetchRunning, loadAll]);
+
   const toggleStar = useCallback(async (gid: string) => {
     const next = new Set(starred);
     const want = !next.has(gid);
@@ -478,7 +555,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     participants, participantMap, total, perDay, cited: CITED, log,
     health, digestsApi, jobsApi, schemaApi,
     starred, toggleStar, searchApi,
-    media,
+    media, fetchMediaAll, fetchMediaOne,
     syncing, lastSync, runSync, runBackup,
   };
 
