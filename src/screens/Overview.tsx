@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { api } from '@/lib/api';
 import { ArrowRight, ArrowUpRight, BookOpen, CheckCircle2, Clock, Database, Download, MessageCircle, RefreshCw, ShieldAlert } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { navigate } from '@/lib/router';
@@ -8,7 +9,7 @@ import { useUI } from '@/lib/ui';
 import { PageHeader } from '@/components/layout/Topbar';
 import { Badge, Button, Card, CardLabel, ChatAvatar, ParticipantAvatar, Popover } from '@/components/ui/primitives';
 import { DayBars, Sparkline } from '@/components/shared/Charts';
-import { digestCitationCount, digestMarkdown, getDigest, type DigestId, type LogEvent } from '@/data';
+import { type DigestId, type LogEvent } from '@/data';
 import { useLive } from '@/lib/live';
 import { fmtDayShort, pct, relDay } from '@/lib/utils';
 
@@ -18,7 +19,7 @@ const BARS = [14, 22, 18, 30, 26, 40, 34, 48, 42, 56, 50, 64, 58, 72, 66, 80, 74
 export function Overview() {
   const store = useStore();
   const live = useLive();
-  const { total: TOTAL, participants: PARTICIPANTS, participantMap: PARTICIPANT_MAP, messageIndex: MESSAGE_INDEX } = live;
+  const { total: TOTAL, participants: PARTICIPANTS } = live;
   const perDay = live.perDay;
   const { toast } = useUI();
   const [tab, setTab] = useState<'all' | 'open' | 'sealed'>('all');
@@ -37,28 +38,39 @@ export function Overview() {
   const groupCount = live.chats.filter((c) => c.kind === 'group').length;
   const directCount = live.chats.filter((c) => c.kind === 'direct').length;
 
-  const novDigest = useMemo(() => getDigest('nov', store.digest), [store.digest]);
-  const decDigest = useMemo(() => getDigest('dec', store.digest), [store.digest]);
+  // Real state only: a month's digest line reflects the stored window when
+  // one exists, and says "not generated" otherwise.
+  const monthRow = (period: string) => {
+    const groupJid = live.chatJidById.get(live.chats.find((c) => c.kind === 'group')?.id ?? '');
+    const rows = live.digestsApi?.months ?? [];
+    return rows.find((m) => m.period === period && m.chat_jid === groupJid) ?? rows.find((m) => m.period === period) ?? null;
+  };
+  const novRow = monthRow('2026-11');
+  const decRow = monthRow('2026-12');
+  const digestLine = (row: typeof novRow) =>
+    row?.window_id
+      ? `v${row.sections} sections · ${row.citations} citations · ${row.model ?? 'model not recorded'}`
+      : 'Digest not yet generated';
 
   const digests = [
     {
       id: 'nov' as DigestId,
       title: 'November 2026',
       status: 'sealed' as const,
-      version: store.digest.nov.version,
+      version: novRow?.window_id ? `${novRow.sections} sections` : 'not generated',
       msgs: TOTAL.nov,
-      citations: digestCitationCount(novDigest),
-      when: 'Digest not yet generated',
+      citations: novRow?.citations ?? 0,
+      when: digestLine(novRow),
       mono: 'NOV',
     },
     {
       id: 'dec' as DigestId,
       title: 'December 2026',
       status: 'open' as const,
-      version: store.digest.dec.version,
+      version: decRow?.window_id ? `${decRow.sections} sections` : 'not generated',
       msgs: TOTAL.dec,
-      citations: digestCitationCount(decDigest),
-      when: 'Digest not yet generated',
+      citations: decRow?.citations ?? 0,
+      when: digestLine(decRow),
       mono: 'DEC',
     },
   ];
@@ -73,29 +85,21 @@ export function Overview() {
     return filtered.slice(0, 6);
   }, [live.log, logFilter]);
 
-  const quickExport = (e: React.MouseEvent, id: DigestId) => {
+  // The export is built server-side from the stored digest, so a card can
+  // never export a summary that does not exist.
+  const quickExport = async (e: React.MouseEvent, id: DigestId) => {
     e.stopPropagation();
-    const d = id === 'nov' ? novDigest : decDigest;
-    const md = digestMarkdown(
-      d,
-      (gid) => MESSAGE_INDEX.get(gid),
-      (m) => PARTICIPANT_MAP.get(m.senderId)?.name ?? 'Unknown',
-      {
-        includeBodies: store.saved.exportIncludesBodies,
-        timezone: store.saved.timezone,
-        modelVersion: store.saved.modelVersion,
-      },
-    );
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${d.month.toLowerCase()}-${d.year}-${d.version}-digest.md`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-    toast('Markdown exported', `${d.month} ${d.year} · ${d.version}`);
+    const row = id === 'nov' ? novRow : decRow;
+    if (!row?.window_id) {
+      toast('No digest to export', `No summary has been generated for ${row?.period ?? (id === 'nov' ? '2026-11' : '2026-12')}.`);
+      return;
+    }
+    try {
+      const name = await api.digestMarkdown(row.window_id, store.saved.exportIncludesBodies);
+      toast('Markdown exported', name);
+    } catch (err) {
+      toast('Export failed', err instanceof Error ? err.message : 'Could not reach the server.');
+    }
   };
 
   const openLogTarget = (l: LogEvent) => {
@@ -114,7 +118,7 @@ export function Overview() {
         actions={
           <>
             <Button icon={<BookOpen size={14} />} onClick={() => navigate('digests', { month: 'dec' })}>
-              December index ({store.digest.dec.version})
+              December reader
             </Button>
             <Button
               variant="primary"
@@ -262,7 +266,7 @@ export function Overview() {
             <button
               type="button"
               onClick={() => navigate('digests', { month: 'dec' })}
-              title={`December 2026 · ${TOTAL.dec} messages · open · digest ${store.digest.dec.version} (${decPctNum.toFixed(1)}%)`}
+              title={`December 2026 · ${TOTAL.dec} messages · open · ${digestLine(decRow)} (${decPctNum.toFixed(1)}%)`}
               className="relative ml-0.5 h-full rounded-r-full bg-primary-soft-2 transition-all hover:bg-primary/65"
               style={{ width: `${decPctNum}%` }}
               aria-label={`Open December digest (${TOTAL.dec} messages)`}

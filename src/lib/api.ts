@@ -164,17 +164,101 @@ export type ApiSearchResult = {
   total: number;
 };
 
+export type ApiDigestMonth = {
+  chat_jid: string;
+  chat_name: string | null;
+  period: string;
+  message_count: number;
+  digest_status: 'open' | 'closed' | 'not-yet-generated' | string;
+  digest_ui_label: string;
+  window_id: string | null;
+  sections: number;
+  citations: number;
+  /** Section headings in order — enough for a jump list without the body. */
+  headings: string[];
+  model: string | null;
+  provider: string | null;
+  generated_at: string | null;
+  /** False when a run would be refused; `blocked_reason` says why. */
+  can_generate: boolean;
+  blocked_reason: string | null;
+};
+
+export type ApiDigestGeneration = {
+  configured: boolean;
+  problem: string | null;
+  enabled: boolean;
+  base_url: string;
+  primary: string;
+  submodel: string;
+  fallbacks: string[];
+  api_key_present: boolean;
+  running: boolean;
+  running_period: string | null;
+  last_run: {
+    job_id: string;
+    status: string;
+    period: string | null;
+    model: string | null;
+    provider: string | null;
+    finished_at: string | null;
+    error: string | null;
+  } | null;
+};
+
+export type ApiDigestSection = {
+  id: string;
+  position: number;
+  heading: string;
+  body_md: string;
+  kind: string;
+  citations: { message_id: string; code: string; excerpt: string | null }[];
+};
+
+export type ApiDigestDetail = {
+  window: {
+    id: string;
+    chat_jid: string;
+    chat_name: string | null;
+    period_start: string;
+    period_end: string;
+    status: string;
+    message_count: number;
+    version: number;
+    updated_at: string;
+    closed_at: string | null;
+  };
+  sections: ApiDigestSection[];
+  provenance: {
+    provider: string | null;
+    model: string | null;
+    prompt_version: string | null;
+    input_message_count: number;
+    generated_at: string | null;
+  } | null;
+};
+
 export type ApiDigests = {
   windows: Record<string, unknown>[];
-  months: {
-    chat_jid: string;
-    period: string;
-    message_count: number;
-    digest_status: string;
-    digest_ui_label: string;
-    window_id: string | null;
+  months: ApiDigestMonth[];
+  /** message_id → every stored exhibit that cites it (empty when none do). */
+  citation_index: Record<string, { code: string; section: string; title: string; window_id: string; period: string }[]>;
+  /** What the server would call today. An object, never a bare "ok". */
+  generation: ApiDigestGeneration;
+  generation_state: string;
+};
+
+export type ApiDigestProbe = {
+  candidates: {
+    role: 'primary' | 'submodel';
+    provider: string;
+    model: string;
+    ok: boolean;
+    detail: string;
+    latencyMs: number;
+    promptTokens: number | null;
+    completionTokens: number | null;
   }[];
-  generation: string;
 };
 
 export type ApiJobs = {
@@ -274,6 +358,22 @@ export const api = {
     return apiFetch<ApiSearchResult>(`/api/search?${qs}`);
   },
   digests: () => apiFetch<ApiDigests>('/api/digests'),
+  /** Stored digest body: sections in order, citations resolved to message ids. */
+  digest: (windowId: string) => apiFetch<ApiDigestDetail>(`/api/digests/${encodeURIComponent(windowId)}`),
+  /** Start a generation run; it runs on the server and this returns at once. */
+  digestGenerate: (chat_jid: string, period: string) =>
+    apiFetch<Record<string, unknown>>('/api/digests/generate', {
+      method: 'POST',
+      body: JSON.stringify({ chat_jid, period }),
+    }),
+  /** One tiny model call per configured model; nothing is stored. */
+  digestProbe: () => apiFetch<ApiDigestProbe>('/api/digests/probe', { method: 'POST', body: '{}' }),
+  /** Server-built Markdown of a stored digest (masked like every export). */
+  digestMarkdown: (windowId: string, includeBodies: boolean) =>
+    downloadFile(
+      `/api/digests/${encodeURIComponent(windowId)}?format=md${includeBodies ? '&bodies=1' : ''}`,
+      'digest.md',
+    ),
   jobs: () => apiFetch<ApiJobs>('/api/jobs'),
   syncRun: () => apiFetch<Record<string, unknown>>('/api/sync/run', { method: 'POST', body: '{}' }),
   backup: (reason?: string) =>

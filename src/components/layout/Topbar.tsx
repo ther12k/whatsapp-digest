@@ -32,7 +32,6 @@ import { useTheme, type Accent } from '@/lib/theme';
 import { relDay } from '@/lib/utils';
 import { Badge, Button, Highlight, Kbd, Popover } from '@/components/ui/primitives';
 import { Dialog } from '@/components/ui/overlay';
-import { DIGESTS } from '@/data/digests';
 import { kindLabel } from '@/data/messages';
 
 export const PAGE_TITLES: Record<Page, string> = {
@@ -447,16 +446,20 @@ export function CommandPalette() {
       },
     ];
 
-    const sections: Cmd[] = DIGESTS.flatMap((d) =>
-      d.sections.map((s) => ({
-        id: `sec-${d.id}-${s.no}`,
-        group: 'Digest sections',
-        label: `${d.month} ${d.year} · ${s.no} ${s.title}`,
-        hint: `${d.status} · ${s.citations.length} citations`,
-        icon: <BookOpen size={16} />,
-        run: () => navigate('digests', { month: d.id, sec: s.no }),
-      })),
-    );
+    // Only stored digest sections are listed: an ungenerated month has no
+    // sections to jump to, so it contributes nothing here.
+    const sections: Cmd[] = (live.digestsApi?.months ?? [])
+      .filter((m) => m.window_id !== null && m.sections > 0)
+      .flatMap((m) =>
+        (m.headings ?? []).map((heading, i) => ({
+          id: `sec-${m.chat_jid}-${m.period}-${i + 1}`,
+          group: 'Digest sections',
+          label: `${m.period} · ${String(i + 1).padStart(2, '0')} ${heading}`,
+          hint: `${m.digest_ui_label} · ${m.chat_name ?? 'chat'}`,
+          icon: <BookOpen size={16} />,
+          run: () => navigate('digests', { month: m.period === '2026-11' ? 'nov' : 'dec', sec: String(i + 1).padStart(2, '0') }),
+        })),
+      );
 
     const theme: Cmd[] = [
       ...(['light', 'dark', 'system'] as const).map((m) => ({

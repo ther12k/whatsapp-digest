@@ -71,7 +71,7 @@ beforeAll(() => {
   db = openDb(config);
   let backupRequested = false;
   const migration = runMigrations(db, config, { onBeforeMigrate: () => { backupRequested = true; } });
-  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8], version: 8 });
+  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8, 9], version: 9 });
   expect(backupRequested).toBe(false);
   seedSmokeFixture(db);
   app = createApp(config, db);
@@ -94,7 +94,7 @@ describe("health + frontend placeholder", () => {
     const { res, json } = await req("/api/health");
     expect(res.status).toBe(200);
     expect(json?.status).toBe("ok");
-    expect(json?.schema_version).toBe(8);
+    expect(json?.schema_version).toBe(9);
     expect(json?.gowa).toMatchObject({ connected: null });
     // Public endpoint: no DB path, no row counts, no upstream URL.
     expect(json).not.toHaveProperty("db");
@@ -247,12 +247,21 @@ describe("synthetic stored data", () => {
     const { res, json } = await req("/api/digests");
     expect(res.status).toBe(200);
     expect(json?.windows).toEqual([]);
-    expect(json?.generation).toBe("not_configured");
+    expect(json?.generation_state).toBe("not_configured");
+    // Generation is described by an object, never a bare "ok": it says
+    // what is configured and why nothing can run, so a caller cannot read
+    // it as "a digest exists".
+    const gen = json?.generation as Record<string, unknown>;
+    expect(gen.enabled).toBe(false);
+    expect(gen.configured).toBe(false);
+    expect(String(gen.problem)).toContain("generation is off");
+    expect(gen.last_run).toBeNull();
     const months = json?.months as Record<string, unknown>[];
     expect(months).toHaveLength(3);
-    expect(months.find((m) => m.chat_jid === GROUP_JID && m.period === "2024-11")).toMatchObject({ digest_status: "not-yet-generated", message_count: 4 });
+    expect(months.find((m) => m.chat_jid === GROUP_JID && m.period === "2024-11")).toMatchObject({ digest_status: "not-yet-generated", message_count: 4, can_generate: false });
     expect(months.find((m) => m.chat_jid === GROUP_JID && m.period === "2024-12")).toMatchObject({ digest_status: "not-yet-generated", message_count: 4 });
     expect(months.find((m) => m.chat_jid === DIRECT_JID && m.period === "2024-11")).toMatchObject({ digest_status: "not-yet-generated", message_count: 1 });
+    for (const m of months) expect(m.window_id).toBeNull();
   });
 
   test("jobs exposes the synthetic sync checkpoints", async () => {

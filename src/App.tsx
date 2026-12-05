@@ -123,7 +123,7 @@ function Shell() {
                 <span>WhatsApp Digest · A private, read-only conversation ledger</span>
                 <span className="inline-flex items-center gap-3">
                   <span className="inline-flex items-center gap-1.5">
-                    <Sparkles size={12} className="text-primary" /> Live archive · {live.total.all} stored messages · digest not yet generated
+                    <Sparkles size={12} className="text-primary" /> Live archive · {live.total.all} stored messages · {(live.digestsApi?.months ?? []).some((m) => m.sections > 0) ? `${(live.digestsApi?.months ?? []).filter((m) => m.sections > 0).length} digest(s) stored` : 'no digest generated yet'}
                   </span>
                   <span>·</span>
                   <button type="button" onClick={() => setNotes(true)} className="font-medium text-primary-ink hover:underline">

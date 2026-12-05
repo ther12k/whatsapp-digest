@@ -2,14 +2,14 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { ArrowUpRight, BookOpen, Check, Download, KeyRound, Lock, LogOut, Palette, Plug, RefreshCw, Save, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { navigate } from '@/lib/router';
-import { api } from '@/lib/api';
+import { api, type ApiDigestProbe } from '@/lib/api';
 import { useStore } from '@/lib/store';
 import { useUI } from '@/lib/ui';
 import { useLive } from '@/lib/live';
 import { PageHeader, ThemePanel } from '@/components/layout/Topbar';
 import { Badge, Button, Card, CardLabel, Input, ParticipantAvatar, Segmented, Select, SettingRow, Switch } from '@/components/ui/primitives';
 import { Note } from '@/components/ui/overlay';
-import { CHUNK_SIZES, GAP_POLICIES, LANGUAGES, MEDIA_WINDOWS, MODELS, RETENTIONS, SEAL_POLICIES, TIMEZONES, WEEK_STARTS } from '@/data/settings';
+import { CHUNK_SIZES, GAP_POLICIES, LANGUAGES, MEDIA_WINDOWS, MODELS, MODEL_SUGGESTIONS, RETENTIONS, SEAL_POLICIES, TIMEZONES, WEEK_STARTS } from '@/data/settings';
 
 type Tab = 'general' | 'appearance' | 'digest' | 'privacy' | 'connection' | 'export' | 'account';
 const TABS: Array<{ id: Tab; label: string; icon: ReactNode }> = [
@@ -53,6 +53,8 @@ export function Settings({ params }: { params: Record<string, string> }) {
   const [exportChatId, setExportChatId] = useState('');
   const [exportMonth, setExportMonth] = useState('202611');
   const [exportFormat, setExportFormat] = useState<'json' | 'md'>('md');
+  const [probeBusy, setProbeBusy] = useState(false);
+  const [probe, setProbe] = useState<ApiDigestProbe['candidates'] | null>(null);
 
   // Months present in the live store (from /api/digests), newest first.
   const exportMonths = useMemo(() => {
@@ -104,6 +106,33 @@ export function Settings({ params }: { params: Record<string, string> }) {
 
   const s = store.settings;
   const set = (patch: Partial<typeof s>) => store.updateSettings(patch);
+  const gen = live.digestsApi?.generation ?? null;
+
+  /** One tiny call per configured model. Refused server-side while
+   *  generation is off, so this cannot spend on a half-set workspace. */
+  const runProbe = async () => {
+    setProbeBusy(true);
+    try {
+      // Save first: the probe reads the stored settings, not this form.
+      const ok = store.dirty ? await store.save() : true;
+      if (!ok) {
+        toast('Settings not saved', store.settingsError ?? 'Could not save the model settings before testing.');
+        return;
+      }
+      const res = await live.probeModels();
+      setProbe(res.candidates);
+      const okCount = res.candidates.filter((c) => c.ok).length;
+      toast(
+        `${okCount} of ${res.candidates.length} model(s) answered`,
+        res.candidates.map((c) => `${c.model}: ${c.ok ? 'ok' : c.detail.slice(0, 80)}`).join(' · '),
+      );
+      await live.refresh();
+    } catch (err) {
+      toast('Model test failed', err instanceof Error ? err.message : 'Could not reach the server.');
+    } finally {
+      setProbeBusy(false);
+    }
+  };
   const chunkIdx = Math.max(0, CHUNK_SIZES.indexOf(`${s.chunkDays} days`));
 
   const switchTab = (next: Tab) => {
@@ -287,8 +316,60 @@ export function Settings({ params }: { params: Record<string, string> }) {
           {tab === 'digest' && (
             <div className="divide-y divide-line">
               <div className="py-4">
-                <Note>Digest generation is not configured on the server — no model is connected. These policy choices are stored in history.db on the server.</Note>
+                <Note tone={gen?.configured ? 'ok' : 'info'}>
+                  {gen
+                    ? gen.configured
+                      ? `Generation is ready: ${gen.primary}${gen.submodel ? ` (submodel ${gen.submodel})` : ''}${gen.fallbacks.length ? `, fallback ${gen.fallbacks.join(', ')}` : ''} via ${gen.base_url}. Saved here, applied on the next run — no redeploy.`
+                      : `Generation is not ready: ${gen.problem}`
+                    : 'Generation settings have not loaded yet.'}
+                  {gen && !gen.api_key_present && ' The API key is a server environment variable (DIGEST_API_KEY); it is never stored in this database or sent to the browser.'}
+                </Note>
               </div>
+              <SettingRow label="Generation enabled" description="Off by default. Nothing runs and no message text leaves this server until this is on.">
+                <Switch checked={s.digestGenerationEnabled} onChange={(v) => set({ digestGenerationEnabled: v })} />
+              </SettingRow>
+              <SettingRow label="API base URL" description="OpenAI-compatible endpoint. The API key comes from the server environment.">
+                <Input value={s.digestApiBaseUrl} onChange={(e) => set({ digestApiBaseUrl: e.target.value })} className="w-[320px]" placeholder="https://…/v1" />
+              </SettingRow>
+              <SettingRow label="Orchestrator model" description="Writes the final digest. Provider prefix comes from the model id (e.g. glm/glm-5.4).">
+                <Input list="digest-models" value={s.digestPrimaryModel} onChange={(e) => set({ digestPrimaryModel: e.target.value })} className="w-[260px]" placeholder="glm/glm-5.4" />
+              </SettingRow>
+              <SettingRow label="Submodel" description="Writes the per-chunk summaries when a month is too large for one call.">
+                <Input list="digest-models" value={s.digestSubmodelModel} onChange={(e) => set({ digestSubmodelModel: e.target.value })} className="w-[260px]" placeholder="ccs/gpt-6-luna" />
+              </SettingRow>
+              <SettingRow label="Fallback models" description="Comma-separated, tried in order when the primary is rate-limited or fails.">
+                <Input list="digest-models" value={s.digestFallbackModels} onChange={(e) => set({ digestFallbackModels: e.target.value })} className="w-[260px]" placeholder="ccs/gpt-6-luna" />
+              </SettingRow>
+              <datalist id="digest-models">
+                {MODEL_SUGGESTIONS.map((m) => <option key={m} value={m} />)}
+              </datalist>
+              <div className="flex flex-wrap items-center justify-between gap-3 py-4">
+                <div className="min-w-0 text-[13px] leading-relaxed text-ink-3">
+                  {gen?.last_run
+                    ? `Last run: ${gen.last_run.status} · ${gen.last_run.period ?? '—'} · ${gen.last_run.model ?? 'no model recorded'}${gen.last_run.error ? ` · ${gen.last_run.error}` : ''}`
+                    : 'No digest run has happened yet.'}
+                </div>
+                <Button
+                  icon={probeBusy ? <RefreshCw size={13} className="spin" /> : <Plug size={13} />}
+                  disabled={probeBusy || !gen?.configured}
+                  title={gen?.configured ? 'One tiny call per configured model — costs a few tokens, stores nothing' : gen?.problem ?? 'Not configured'}
+                  onClick={() => void runProbe()}
+                >
+                  {probeBusy ? 'Testing…' : 'Test models'}
+                </Button>
+              </div>
+              {probe && (
+                <div className="space-y-1.5 pb-4">
+                  {probe.map((c) => (
+                    <div key={`${c.role}-${c.model}`} className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-card-2/70 px-3 py-2 text-xs">
+                      <Badge tone={c.ok ? 'ok' : 'bad'}>{c.ok ? 'answered' : 'failed'}</Badge>
+                      <span className="code font-medium text-ink">{c.model}</span>
+                      <span className="text-ink-3">{c.role} · {c.provider} · {c.latencyMs} ms{c.promptTokens !== null ? ` · ${c.promptTokens}+${c.completionTokens ?? 0} tokens` : ''}</span>
+                      <span className="min-w-0 flex-1 truncate text-ink-2" title={c.detail}>{c.detail}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
               <SettingRow label="Chunk size" description="Day-window chunks per build. Hash-matched chunks are reused on rebuild.">
                 <Select value={CHUNK_SIZES[chunkIdx]} onChange={(v) => set({ chunkDays: Number(v.split(' ')[0]) })} options={CHUNK_SIZES.map((t) => ({ value: t, label: t }))} className="w-[180px]" />
               </SettingRow>
@@ -301,8 +382,8 @@ export function Settings({ params }: { params: Record<string, string> }) {
               <SettingRow label="Coverage gaps" description="What happens when no messages were stored for a range of days.">
                 <Select value={s.gapPolicy} onChange={(v) => set({ gapPolicy: v })} options={GAP_POLICIES} className="w-[260px]" />
               </SettingRow>
-              <SettingRow label="Summary model" description="Recorded per digest in model_provenance.">
-                <Select value={s.modelVersion} onChange={(v) => set({ modelVersion: v })} options={MODELS.map((m) => ({ value: m, label: `Model ${m}` }))} className="w-[160px]" />
+              <SettingRow label="Policy version label" description="A label for this policy set. The model that actually wrote a digest is recorded per digest in model_provenance.">
+                <Select value={s.modelVersion} onChange={(v) => set({ modelVersion: v })} options={MODELS.map((m) => ({ value: m, label: `Policy ${m}` }))} className="w-[160px]" />
               </SettingRow>
             </div>
           )}

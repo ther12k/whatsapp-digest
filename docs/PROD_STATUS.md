@@ -1,7 +1,7 @@
 # Prod status
 
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
-unit), schema **v8**. Last verified **2026-12-05** (live `curl` + login):
+unit), schema **v9**. Last verified **2026-12-05** (live `curl` + login):
 
 - **No network-level access control.** NPM proxy host id 27 has
   `access_list_id = 0` (access list 1 `wac-basic-auth` exists but is
@@ -55,18 +55,39 @@ unit), schema **v8**. Last verified **2026-12-05** (live `curl` + login):
 
 ## Digest generation
 
-**Not implemented, by decision.** No model or provider is configured, no
-AI call is made, and no money is spent. `/api/digests` returns
-`generation: "not_configured"` and labels every month
-"Not yet generated". The month readers are a stored-message index, not a
-model summary. `digest_windows`, `digest_sections`,
-`digest_citations`, and `model_provenance` are all empty.
+**Implemented; off by default and never scheduled.** A run happens only
+when an operator POSTs `/api/digests/generate` (or clicks Generate in a
+month reader), and only with Settings → Digest policy → "Generation
+enabled". The orchestrator model, submodel, fallbacks and API base URL are
+settings (changeable without a redeploy); the API key is the server
+environment variable `DIGEST_API_KEY`/`OPENAI_API_KEY` and is never stored
+in `history.db` or sent to the browser.
+
+- A stored digest records the model that actually answered, its provider,
+  the prompt version, the input message count, and the provider's own token
+  usage (`model_provenance`, `digest_jobs`).
+- Citations resolve to stored message ids of that chat and month. A
+  reference outside the input is dropped; with `citationsRequired` on, a
+  section left with no valid citation is dropped. Refusals store nothing:
+  generation off, no key, no messages, input over the 60 000-character cap,
+  or a closed month.
+- A past month's window is immutable once written; the current month's
+  window is rebuilt in place at version +1.
+- A month with no stored window is reported as `not-yet-generated`,
+  including a window row left with no sections by a failed run.
+- The Markdown export of a digest is built server-side from stored rows and
+  goes through the same masking as message exports.
+
+Nothing in this section existed in the deployed build before the
+2026-12-05 deploy; the live state is recorded in the verification section
+of the deploy report.
 
 ## Not done
 
-- **Scheduling.** No cron/systemd timer exists for the 3-hour sync or the
-  daily backup. Backups run on server start (if none exists for the
-  Jakarta date) and on demand. A timer needs operator approval.
+- **Scheduling.** No cron/systemd timer exists for the 3-hour sync, the
+  daily backup, or a monthly digest run. Backups run on server start (if
+  none exists for the Jakarta date) and on demand. A timer needs operator
+  approval.
 - **Voice-note transcription.** Out of scope for v1.
 - **GitHub object purge.** History was rewritten to root `14d2746`, but
   old commits (`477d1c3`, `0ea29c0`, `210b218`) are still served by

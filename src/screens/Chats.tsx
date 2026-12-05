@@ -26,7 +26,7 @@ import { useClickOutside } from '@/lib/hooks';
 import { PageHeader } from '@/components/layout/Topbar';
 import { Badge, Button, Card, CardLabel, ChatAvatar, EmptyState, Highlight, Input, ParticipantAvatar, Popover, Segmented, Select } from '@/components/ui/primitives';
 import { TimelineScrubber } from '@/components/shared/Charts';
-import { CITED, fmtBytes, kindLabel, type Message } from '@/data';
+import { fmtBytes, kindLabel, type Message } from '@/data';
 import { MediaFileCard, MediaLightbox, canOpenMedia, isVoiceNote, mediaStateLabel } from '@/components/shared/MediaFile';
 import { mediaFileUrl } from '@/lib/api';
 import { useLive } from '@/lib/live';
@@ -134,7 +134,7 @@ export function Chats({ params }: { params: Record<string, string> }) {
   const terms = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const matchesQuery = (m: Message) => {
     if (!terms.length) return true;
-    const cites = (CITED[m.gid] ?? []).map((c) => c.code).join(' ');
+    const cites = (live.cited[m.gid] ?? []).map((c) => c.code).join(' ');
     const hay = ((m.body ?? '') + ' ' + m.filename + ' ' + m.senderName + ' ' + m.gid + ' ' + m.hash + ' ' + kindLabel(m) + ' ' + cites).toLowerCase();
     return terms.every((t) => hay.includes(t));
   };
@@ -146,7 +146,7 @@ export function Chats({ params }: { params: Record<string, string> }) {
         (m) =>
           (sender === 'all' || m.senderId === sender) &&
           matchesQuery(m) &&
-          (tab === 'cited' ? !!CITED[m.gid]?.length : tab === 'starred' ? stars.has(m.gid) : tab === 'media' ? m.kind !== 'text' : true),
+          (tab === 'cited' ? !!live.cited[m.gid]?.length : tab === 'starred' ? stars.has(m.gid) : tab === 'media' ? m.kind !== 'text' : true),
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [inScope, sender, tab, stars, q],
@@ -196,7 +196,7 @@ export function Chats({ params }: { params: Record<string, string> }) {
   const counts = {
     all: inScope.length,
     media: inScope.filter((m) => m.kind !== 'text').length,
-    cited: inScope.filter((m) => CITED[m.gid]?.length).length,
+    cited: inScope.filter((m) => live.cited[m.gid]?.length).length,
     starred: inScope.filter((m) => stars.has(m.gid)).length,
   };
 
@@ -603,9 +603,9 @@ function MessageBubble({
   onCite: (gid: string, code?: string) => void;
   highlight: boolean;
 }) {
-  const { participantMap: PARTICIPANT_MAP } = useLive();
-  const p = PARTICIPANT_MAP.get(m.senderId);
-  const cited = CITED[m.gid] ?? [];
+  const live = useLive();
+  const p = live.participantMap.get(m.senderId);
+  const cited = live.cited[m.gid] ?? [];
 
   return (
     <div id={'m-' + m.gid} className={cn('chat-row group anim-up flex items-end gap-2.5 py-1 scroll-mt-24', highlight && 'flash')}>
@@ -753,7 +753,7 @@ function MediaGrid({ msgs, onOpen }: { msgs: Message[]; onOpen: (m: Message) => 
       ) : (
         <div className="grid grid-cols-4 gap-3">
           {msgs.map((m) => {
-            const cited = CITED[m.gid] ?? [];
+            const cited = live.cited[m.gid] ?? [];
             return (
               <button
                 key={m.gid}

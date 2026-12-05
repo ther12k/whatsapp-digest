@@ -22,6 +22,15 @@ export type Settings = {
   citationsRequired: boolean;
   gapPolicy: string;
   modelVersion: string;
+  // Digest generation (model/provider). The API key is NEVER here: it is
+  // read from the process environment (DIGEST_API_KEY / OPENAI_API_KEY).
+  digestGenerationEnabled: boolean;
+  digestApiBaseUrl: string;
+  digestPrimaryModel: string;
+  /** Submodel: writes the per-chunk summaries when a month is chunked. */
+  digestSubmodelModel: string;
+  /** Comma-separated, tried in order after the primary model. */
+  digestFallbackModels: string;
   hashIdentifiers: boolean;
   storeMediaBodies: boolean;
   mediaFetchWindow: string;
@@ -45,6 +54,15 @@ export const DEFAULT_SETTINGS: Settings = {
   citationsRequired: true,
   gapPolicy: "document",
   modelVersion: "v3",
+  // Off by default: sending message text to an endpoint is a deliberate
+  // operator decision, never a default. The defaults name the decided
+  // stack (9Router; GLM 5.4 orchestrator, Luna fallback) but nothing runs
+  // until the switch is on and a key exists in the environment.
+  digestGenerationEnabled: false,
+  digestApiBaseUrl: "https://9router.halotec.my.id/v1",
+  digestPrimaryModel: "glm/glm-5.4",
+  digestSubmodelModel: "ccs/gpt-6-luna",
+  digestFallbackModels: "ccs/gpt-6-luna",
   hashIdentifiers: true,
   storeMediaBodies: true,
   mediaFetchWindow: "off-peak",
@@ -56,12 +74,31 @@ export const DEFAULT_SETTINGS: Settings = {
 
 const KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[];
 
+/** A value that looks like a credential must never be stored in
+ *  app_settings (the API key belongs in the server environment only). */
+export function looksLikeSecret(value: string): boolean {
+  return /^(sk[-_]|ak-|Bearer\s)|[A-Za-z0-9_-]{40,}/.test(value.trim());
+}
+
+/** Keys whose value is a URL or a model id — rejected when it is a
+ *  credential pasted into the wrong field by mistake. */
+const NO_SECRET_KEYS = new Set<keyof Settings>([
+  "digestApiBaseUrl",
+  "digestPrimaryModel",
+  "digestFallbackModels",
+]);
+
 function isValidValue(key: keyof Settings, value: unknown): boolean {
   const d = DEFAULT_SETTINGS[key];
   if (key === "density") return value === "comfortable" || value === "compact";
   if (typeof d === "boolean") return typeof value === "boolean";
   if (typeof d === "number") return typeof value === "number" && Number.isFinite(value);
-  if (typeof d === "string") return typeof value === "string";
+  if (typeof d === "string") {
+    if (typeof value !== "string") return false;
+    if (NO_SECRET_KEYS.has(key) && looksLikeSecret(value)) return false;
+    if (key === "digestApiBaseUrl" && value !== "" && !/^https?:\/\/[^\s]+$/i.test(value)) return false;
+    return true;
+  }
   return false;
 }
 

@@ -10,19 +10,16 @@ import { Drawer, Note } from '@/components/ui/overlay';
 import { CoverageGrid } from '@/components/shared/Charts';
 import { DigestRich } from '@/components/shared/DigestText';
 import {
-  DIGESTS,
-  DIGEST_BANNER,
-  VERSION_HISTORY,
+  digestBanner,
   digestCitationCount,
+  digestFromApi,
   digestMarkdown,
-  getDigest,
   type Digest,
   type DigestId,
-  type VersionRecord,
 } from '@/data';
 import { useLive } from '@/lib/live';
-import { api } from '@/lib/api';
-import { fmtDayShort, shortHash } from '@/lib/utils';
+import { api, type ApiDigestGeneration, type ApiDigestMonth } from '@/lib/api';
+import { fmtDayShort } from '@/lib/utils';
 
 export function Digests({ params }: { params: Record<string, string> }) {
   const store = useStore();
@@ -33,7 +30,36 @@ export function Digests({ params }: { params: Record<string, string> }) {
   const { toast, openExhibit, paletteOpen, notesOpen, exhibit } = useUI();
   const [view, setView] = useState<'list' | 'reader'>(params.month ? 'reader' : 'list');
   const [id, setId] = useState<DigestId>(params.month === 'nov' ? 'nov' : 'dec');
-  const d = useMemo(() => getDigest(id, store.digest), [id, store.digest]);
+  // Both readers are the M2MPD chat's months by default; the API tells us
+  // which chat/month rows exist, and the reader renders only what is
+  // stored. A month with no window is "not generated" — never a summary.
+  const period = id === 'nov' ? '2026-11' : '2026-12';
+  const monthApi = useMemo(() => {
+    const rows = live.digestsApi?.months ?? [];
+    const group = live.chats.find((c) => c.kind === 'group');
+    const byGroup = rows.find((m) => m.period === period && m.chat_jid === live.chatJidById.get(group?.id ?? ''));
+    return byGroup ?? rows.find((m) => m.period === period) ?? null;
+  }, [live.digestsApi, live.chats, live.chatJidById, period]);
+  const storedDays = useMemo(
+    () => live.perDay(period as '2026-11' | '2026-12').map((x) => Number(x.day.slice(-2))),
+    [live.perDay, period],
+  );
+  const d = useMemo<Digest | null>(
+    () =>
+      monthApi
+        ? digestFromApi(id, monthApi, live.digestDetail, {
+            counts: Object.fromEntries(live.perDay(period as '2026-11' | '2026-12').map((x) => [x.day, x.count])),
+            storedDays,
+          })
+        : null,
+    [monthApi, live.digestDetail, live.perDay, storedDays, id, period],
+  );
+  // Load the stored window body when the reader opens on a month that has one.
+  useEffect(() => {
+    if (view !== 'reader') return;
+    void live.loadDigest(monthApi?.window_id ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, monthApi?.window_id]);
   const [history, setHistory] = useState(false);
   const [mdOpen, setMdOpen] = useState(false);
   const [mdBodies, setMdBodies] = useState(store.saved.exportIncludesBodies);
@@ -47,7 +73,7 @@ export function Digests({ params }: { params: Record<string, string> }) {
   // All citations in reading order for ←/→ stepping inside ExhibitHost.
   const allExhibits = useMemo<ExhibitSibling[]>(
     () =>
-      d.sections.flatMap((s) =>
+      (d?.sections ?? []).flatMap((s) =>
         s.citations.map((c) => ({
           code: c.code,
           gid: c.gid,
@@ -75,7 +101,7 @@ export function Digests({ params }: { params: Record<string, string> }) {
 
   useEffect(() => {
     if (view !== 'reader') return;
-    const els = d.sections.map((s) => document.getElementById('sec-' + s.no)).filter((x): x is HTMLElement => !!x);
+    const els = (d?.sections ?? []).map((s) => document.getElementById('sec-' + s.no)).filter((x): x is HTMLElement => !!x);
     if (!els.length) return;
     const io = new IntersectionObserver(
       (entries) => {
@@ -98,9 +124,10 @@ export function Digests({ params }: { params: Record<string, string> }) {
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
       if (e.key === 'j' || e.key === 'k') {
         e.preventDefault();
-        const idx = d.sections.findIndex((s) => s.no === active);
-        const nextIdx = e.key === 'j' ? Math.min(d.sections.length - 1, idx + 1) : Math.max(0, idx - 1);
-        const target = d.sections[nextIdx];
+        const list = d?.sections ?? [];
+        const idx = list.findIndex((s) => s.no === active);
+        const nextIdx = e.key === 'j' ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
+        const target = list[nextIdx];
         if (target) {
           setActive(target.no);
           document.getElementById('sec-' + target.no)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -109,75 +136,191 @@ export function Digests({ params }: { params: Record<string, string> }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [view, history, mdOpen, paletteOpen, notesOpen, exhibit, active, d.sections]);
+  }, [view, history, mdOpen, paletteOpen, notesOpen, exhibit, active, d]);
 
-  const buildMd = (includeBodies = store.saved.exportIncludesBodies) =>
-    digestMarkdown(
-      d,
-      (gid) => MESSAGE_INDEX.get(gid),
-      (m) => PARTICIPANT_MAP.get(m.senderId)?.name ?? 'Unknown',
-      {
-        includeBodies,
-        timezone: store.saved.timezone,
-        modelVersion: store.saved.modelVersion,
-      },
-    );
+  // Preview text mirrors the server builder from the loaded detail, so what
+  // you copy matches what the download contains. The download itself is
+  // built server-side (masked, same rules as every export).
+  const previewMd = (includeBodies: boolean): string =>
+    d
+      ? digestMarkdown(
+          d,
+          (gid) => MESSAGE_INDEX.get(gid),
+          (m) => PARTICIPANT_MAP.get(m.senderId)?.name ?? 'Unknown',
+          { includeBodies, timezone: store.saved.timezone, banner: digestBanner(d.sections.length > 0) },
+        )
+      : '';
 
-  const downloadMd = (includeBodies = store.saved.exportIncludesBodies) => {
-    const md = buildMd(includeBodies);
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${d.month.toLowerCase()}-${d.year}-${d.version}-digest.md`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-    toast('Markdown exported', `${d.month} ${d.year} · ${d.version} · ${digestCitationCount(d)} exhibits`);
+  const downloadMd = async (includeBodies = store.saved.exportIncludesBodies) => {
+    if (!d?.windowId) {
+      toast('No digest to export', 'No summary has been generated for this month.');
+      return;
+    }
+    try {
+      const name = await api.digestMarkdown(d.windowId, includeBodies);
+      toast('Markdown exported', name);
+    } catch (err) {
+      toast('Export failed', err instanceof Error ? err.message : 'Could not reach the server.');
+    }
   };
 
   const copyMd = (includeBodies = store.saved.exportIncludesBodies) => {
-    const md = buildMd(includeBodies);
+    const md = previewMd(includeBodies);
+    if (!md) {
+      toast('No digest to copy', 'No summary has been generated for this month.');
+      return;
+    }
     navigator.clipboard
       ?.writeText(md)
-      .then(() => toast('Markdown copied', `${d.month} ${d.year} · ${d.version}`))
+      .then(() => toast('Markdown copied', `${d?.month} ${d?.year} · ${d?.version}`))
       .catch(() => toast('Clipboard unavailable', 'Use Download .md to save'));
   };
 
-  if (view === 'list') return <ListView decVersion={store.digest.dec.version} tz={store.saved.timezone} onOpen={(m) => navigate('digests', { month: m })} />;
-  const monthApi = live.digestsApi?.months.find((m) => m.period === (id === 'nov' ? '2026-11' : '2026-12'));
-  if (!d.sections.length) {
+  if (view === 'list') {
+    return (
+      <ListView
+        months={live.digestsApi?.months ?? []}
+        generation={live.digestsApi?.generation ?? null}
+        tz={store.saved.timezone}
+        onOpen={(m) => navigate('digests', { month: m })}
+      />
+    );
+  }
+  const generation = live.digestsApi?.generation ?? null;
+  if (!d || d.sections.length === 0) {
     return (
       <div className="space-y-5">
-        <Button icon={<ArrowLeft size={14} />} onClick={() => navigate('digests', { view: 'list' })}>All digests</Button>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <Button icon={<ArrowLeft size={14} />} onClick={() => navigate('digests', { view: 'list' })}>All digests</Button>
+          <Segmented
+            value={id}
+            onChange={(v) => navigate('digests', { month: v })}
+            items={[{ value: 'nov', label: 'Nov 2026' }, { value: 'dec', label: 'Dec 2026' }]}
+          />
+        </div>
         <Card className="p-7">
-          <CardLabel>{d.month} {d.year}</CardLabel>
-          <h1 className="mt-3 font-serif text-3xl font-semibold">Digest unavailable</h1>
+          <CardLabel>{d ? `${d.month} ${d.year}` : period}</CardLabel>
+          <h1 className="mt-3 font-serif text-3xl font-semibold">Digest not yet generated</h1>
           <p className="mt-3 text-sm text-ink-2">
-            {monthApi?.message_count ?? 0} stored messages. No digest content is bundled; generation is {live.digestsApi?.generation ?? 'not_configured'}.
+            {monthApi?.message_count ?? 0} stored messages in this month{monthApi?.chat_name ? ` (${monthApi.chat_name})` : ''}. No model summary exists for this month yet, so there is nothing to read here.
           </p>
-          <p className="mt-2 text-sm text-ink-3">Use the month export on the digests page to download stored messages. Review it before sharing.</p>
+          {live.digestDetailError && <p className="mt-2 text-sm text-bad">{live.digestDetailError}</p>}
+          <GeneratePanel
+            month={monthApi}
+            generation={generation}
+            busy={live.digestBusy}
+            onGenerate={async () => {
+              if (!monthApi) return;
+              try {
+                await live.generateDigest(monthApi.chat_jid, monthApi.period);
+                const after = live.digestsApi?.months.find((m) => m.chat_jid === monthApi.chat_jid && m.period === monthApi.period);
+                const last = live.digestsApi?.generation.last_run;
+                toast(
+                  after?.window_id ? 'Digest generated' : 'No digest stored',
+                  after?.window_id
+                    ? `${after.sections} section(s) · ${after.citations} citation(s) · ${after.model ?? 'model not recorded'}`
+                    : last?.error ?? after?.blocked_reason ?? 'The run did not store a digest.',
+                );
+              } catch (err) {
+                toast('Generation failed', err instanceof Error ? err.message : 'Could not reach the server.');
+              }
+            }}
+          />
+          <p className="mt-3 text-sm text-ink-3">A month export is still available on the digests list; review it before sharing.</p>
         </Card>
       </div>
     );
   }
   return (
     <Reader
-      d={d} dec={store.digest.dec} tz={store.saved.timezone} modelVersion={store.saved.modelVersion}
-      weekStartsOn={store.saved.weekStartsOn} building={false} active={active} setActive={setActive}
+      d={d} tz={store.saved.timezone}
+      weekStartsOn={store.saved.weekStartsOn} active={active} setActive={setActive}
       counts={counts} history={history} setHistory={setHistory} mdOpen={mdOpen} setMdOpen={setMdOpen}
-      mdBodies={mdBodies} setMdBodies={setMdBodies} mdPreview={buildMd(mdBodies)}
+      mdBodies={mdBodies} setMdBodies={setMdBodies} mdPreview={previewMd(mdBodies)}
+      generation={generation} busy={live.digestBusy}
       onSwitch={(m) => navigate('digests', { month: m })} onBack={() => navigate('digests', { view: 'list' })}
-      onExport={() => downloadMd()} onDownloadPreview={() => downloadMd(mdBodies)} onCopyPreview={() => copyMd(mdBodies)}
-      onRebuild={() => toast('Digest generation not configured', 'No model is connected on the server.')}
+      onExport={() => void downloadMd()} onDownloadPreview={() => void downloadMd(mdBodies)} onCopyPreview={() => copyMd(mdBodies)}
+      onRebuild={async () => {
+        try {
+          await live.generateDigest(d.chatJid, d.period);
+          const after = live.digestsApi?.generation.last_run;
+          toast(
+            after?.status === 'succeeded' ? 'Digest rebuilt' : 'Rebuild did not store a digest',
+            after?.status === 'succeeded'
+              ? `${d.period} · version ${d.version} · ${after.model ?? 'model not recorded'}`
+              : after?.error ?? 'The run failed.',
+          );
+        } catch (err) {
+          toast('Rebuild failed', err instanceof Error ? err.message : 'Could not reach the server.');
+        }
+      }}
       onCite={(gid, code) => openExhibit(gid, { code, digestLabel: `${d.month} ${d.year}`, siblings: allExhibits })}
     />
   );
 }
 
+/** Generation controls for a month with no stored digest. Every state is
+ *  spelled out: what would be called, and what blocks it. */
+function GeneratePanel({
+  month,
+  generation,
+  busy,
+  onGenerate,
+}: {
+  month: { chat_jid: string; chat_name: string | null; period: string; message_count: number; can_generate: boolean; blocked_reason: string | null } | null | undefined;
+  generation: { configured: boolean; problem: string | null; primary: string; submodel: string; fallbacks: string[]; api_key_present: boolean; base_url: string; running: boolean } | null;
+  busy: boolean;
+  onGenerate: () => Promise<void>;
+}) {
+  if (!month) return null;
+  const blocked = month.blocked_reason ?? generation?.problem ?? null;
+  const ready = month.can_generate && !!generation?.configured;
+  return (
+    <div className="mt-5 rounded-xl border border-line bg-card-2/70 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[13px] font-semibold text-ink">Generate this digest</div>
+          <div className="mt-1 text-xs leading-relaxed text-ink-2">
+            {generation
+              ? `Orchestrator: ${generation.primary || 'none'}${generation.submodel ? ` · submodel: ${generation.submodel}` : ''}${generation.fallbacks.length ? ` · fallback: ${generation.fallbacks.join(', ')}` : ''}`
+              : 'Generation settings not loaded.'}
+          </div>
+          {generation && (
+            <div className="mt-1 text-xs text-ink-3">
+              {generation.api_key_present ? 'API key present in the server environment.' : 'No API key in the server environment.'} {generation.base_url ? `Endpoint: ${generation.base_url}` : ''}
+            </div>
+          )}
+          {blocked && <div className="mt-2 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-ink-2">{blocked}</div>}
+        </div>
+        <Button
+          variant="primary"
+          icon={<RefreshCw size={14} />}
+          disabled={!ready || busy || generation?.running}
+          title={!ready ? blocked ?? 'Generation is not ready' : 'Run the configured model over this month'}
+          onClick={() => void onGenerate()}
+        >
+          {busy || generation?.running ? 'Generating…' : `Generate ${month.period}`}
+        </Button>
+      </div>
+      <p className="mt-2 text-[11px] leading-relaxed text-ink-3">
+        {month.message_count} stored message(s) will be sent to the endpoint above. Nothing is stored unless the model answers with a cited summary.
+      </p>
+    </div>
+  );
+}
+
 /* ---------------- List ---------------- */
-function ListView({ decVersion, tz, onOpen }: { decVersion: string; tz: string; onOpen: (id: DigestId) => void }) {
+function ListView({
+  months,
+  generation,
+  tz,
+  onOpen,
+}: {
+  months: ApiDigestMonth[];
+  generation: ApiDigestGeneration | null;
+  tz: string;
+  onOpen: (id: DigestId) => void;
+}) {
   const live = useLive();
   const { toast } = useUI();
   const [exportFormat, setExportFormat] = useState<'json' | 'md'>('md');
@@ -193,43 +336,56 @@ function ListView({ decVersion, tz, onOpen }: { decVersion: string; tz: string; 
       setExportBusy(false);
     }
   };
+  const cards = (['nov', 'dec'] as DigestId[]).map((id) => {
+    const period = id === 'nov' ? '2026-11' : '2026-12';
+    const groupJid = live.chatJidById.get(live.chats.find((c) => c.kind === 'group')?.id ?? '');
+    const row = months.find((m) => m.period === period && m.chat_jid === groupJid) ?? months.find((m) => m.period === period);
+    return { id, period, row };
+  });
+  const anyDigest = months.some((m) => m.sections > 0);
   return (
     <div>
-      <PageHeader file="03 / Monthly readers" title="Digests" subtitle="Monthly digests and message exports. No digest has been generated." />
+      <PageHeader
+        file="03 / Monthly readers"
+        title="Digests"
+        subtitle={anyDigest ? 'Monthly digests generated from the stored messages.' : 'Monthly digests and message exports. No digest has been generated yet.'}
+      />
       <div className="grid grid-cols-2 gap-5">
-        {DIGESTS.map((base) => {
-          const isNov = base.id === 'nov';
-          const monthApi = live.digestsApi?.months.find((m) => m.period === (isNov ? '2026-11' : '2026-12'));
-          const msgCount = monthApi?.message_count ?? (isNov ? live.total.nov : live.total.dec);
-          const statusLabel = monthApi?.digest_ui_label ?? 'Not yet generated';
+        {cards.map(({ id, period, row }) => {
+          const hasDigest = !!row?.window_id;
+          const month = row ? monthNameOf(row.period) : monthNameOf(period);
+          const year = period.slice(0, 4);
+          const chatLabel = row?.chat_name ?? 'M2MPD Team';
           return (
-            <Card key={base.id} className={cn('ledger-pad relative overflow-hidden border-primary/20 bg-gradient-to-br from-hero-a to-hero-b p-7')}>
+            <Card key={id} className="ledger-pad relative overflow-hidden border-primary/20 bg-gradient-to-br from-hero-a to-hero-b p-7">
               <div className="hero-grid absolute inset-0 opacity-60" />
               <div className="relative">
                 <div className="flex items-start justify-between">
-                  <CardLabel className="text-primary-ink">{isNov ? 'Case file · Closed month' : 'Case file · Open month'}</CardLabel>
-                  {!isNov && (
-                    <Badge tone="ok" dot pulse>
-                      open
-                    </Badge>
+                  <CardLabel className="text-primary-ink">{id === 'nov' ? 'Past month' : 'Current month'}</CardLabel>
+                  {id === 'nov' ? (
+                    hasDigest ? <span className="stamp text-[18px]">Sealed</span> : <Badge tone="muted">not generated</Badge>
+                  ) : (
+                    <Badge tone="ok" dot pulse>open</Badge>
                   )}
-                  {isNov && <span className="stamp text-[18px]">Sealed</span>}
                 </div>
                 <h2 className="mt-3 font-serif text-[30px] font-semibold leading-tight tracking-tight text-ink">
-                  {base.month} <em className="font-normal text-primary-ink">{base.year}</em>
+                  {month} <em className="font-normal text-primary-ink">{year}</em>
                 </h2>
-                <p className="mt-2 text-[14px] leading-relaxed text-ink-2">{base.summary}</p>
+                <p className="mt-2 text-[14px] leading-relaxed text-ink-2">
+                  {hasDigest
+                    ? `${chatLabel} · ${row!.sections} section(s) citing ${row!.citations} stored message(s), written by ${row!.model ?? 'an unrecorded model'}.`
+                    : `No digest has been generated for ${chatLabel} in ${period}.`}
+                </p>
                 <div className="mt-4 flex flex-wrap gap-1.5">
-                  <Badge tone="outline" className="bg-card/70">digest {isNov ? 'not generated' : decVersion}</Badge>
-                  <Badge tone="outline" className="bg-card/70">{msgCount} messages{isNov ? '' : ' so far'}</Badge>
-                  
+                  <Badge tone="outline" className="bg-card/70">digest {hasDigest ? `v${row!.sections}` : 'not generated'}</Badge>
+                  <Badge tone="outline" className="bg-card/70">{row?.message_count ?? 0} messages</Badge>
                   <Badge tone="outline" className="bg-card/70">{tz}</Badge>
-                  <Badge tone="outline" className="bg-card/70">server: {statusLabel}</Badge>
+                  <Badge tone="outline" className="bg-card/70">server: {row?.digest_ui_label ?? 'Not yet generated'}</Badge>
                 </div>
                 <div className="mt-5 flex items-center justify-between">
-                  <span className="text-xs text-ink-2">Digest not yet generated</span>
-                  <Button variant={isNov ? 'ink' : 'primary'} iconRight={<ArrowLeft size={14} className="rotate-180" />} onClick={() => onOpen(base.id)}>
-                    Open reader
+                  <span className="text-xs text-ink-2">{hasDigest ? `Generated ${String(row!.generated_at).slice(0, 10)}` : 'Nothing to read yet'}</span>
+                  <Button variant={id === 'nov' ? 'ink' : 'primary'} iconRight={<ArrowLeft size={14} className="rotate-180" />} onClick={() => onOpen(id)}>
+                    {hasDigest ? 'Open reader' : 'Open month'}
                   </Button>
                 </div>
               </div>
@@ -237,6 +393,22 @@ function ListView({ decVersion, tz, onOpen }: { decVersion: string; tz: string; 
           );
         })}
       </div>
+      {generation && (
+        <Card className="mt-5 flex flex-wrap items-center gap-2 p-5 text-[13px] leading-relaxed text-ink-2">
+          <span className="font-medium text-ink">Generation</span>
+          <Badge tone={generation.configured ? 'ok' : 'muted'}>{generation.configured ? 'ready' : 'not configured'}</Badge>
+          <span>
+            {generation.configured
+              ? `${generation.primary}${generation.submodel ? ` · submodel ${generation.submodel}` : ''}${generation.fallbacks.length ? ` · fallback ${generation.fallbacks.join(', ')}` : ''} via ${generation.base_url}`
+              : generation.problem}
+          </span>
+          {generation.last_run && (
+            <span className="text-ink-3">
+              · last run {generation.last_run.status} ({generation.last_run.period ?? '—'}, {generation.last_run.model ?? 'no model recorded'})
+            </span>
+          )}
+        </Card>
+      )}
       <Card className="mt-5 flex flex-wrap items-center gap-3 p-5">
         <Download size={18} className="mt-0.5 shrink-0 text-primary" />
         <div className="min-w-0 flex-1 text-[13px] leading-relaxed text-ink-2">
@@ -263,21 +435,27 @@ function ListView({ decVersion, tz, onOpen }: { decVersion: string; tz: string; 
       <Card className="mt-5 flex items-start gap-3 p-5">
         <Layers size={18} className="mt-0.5 text-primary" />
         <div className="text-[13px] leading-relaxed text-ink-2">
-          Every section cites exhibits that resolve to real stored messages, and clicking an exhibit opens that exact message in Chats. No model summary has been generated for either month.
+          {anyDigest
+            ? 'Every section of a stored digest cites exhibits that resolve to real stored messages; clicking an exhibit opens that exact message in Chats.'
+            : 'A digest is generated on request from the stored messages and is labelled with the model that wrote it. No model summary exists for either month yet.'}
         </div>
       </Card>
     </div>
   );
 }
 
+function monthNameOf(period: string): string {
+  const names = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  return names[Number(period.slice(5, 7)) - 1] ?? period;
+}
+
 /* ---------------- Reader ---------------- */
 function Reader(props: {
   d: Digest;
-  dec: { version: string; covered: number; onFile: number; chunks: number };
   tz: string;
-  modelVersion: string;
   weekStartsOn: string;
-  building: boolean;
+  generation: ApiDigestGeneration | null;
+  busy: boolean;
   active: string;
   setActive: (s: string) => void;
   counts: Record<string, number>;
@@ -298,11 +476,10 @@ function Reader(props: {
 }) {
   const {
     d,
-    dec,
     tz,
-    modelVersion,
     weekStartsOn,
-    building,
+    generation,
+    busy,
     active,
     setActive,
     counts,
@@ -323,33 +500,30 @@ function Reader(props: {
   } = props;
   const live = useLive();
   const sealed = d.status === 'sealed';
-  const onFile = sealed ? live.total.nov : dec.onFile;
+  const onFile = d.messageCount;
   const jump = (no: string) => {
     setActive(no);
     document.getElementById('sec-' + no)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const versions: VersionRecord[] = useMemo(() => {
-    const base: VersionRecord[] = VERSION_HISTORY[d.id].map((v) => ({ ...v, current: false }));
-    if (d.id === 'dec') {
-      const cur = Number((d.version.split('.')[1] ?? ''));
-      for (let n = 5; n <= cur; n++) {
-        base.unshift({
-          version: `v1.${n}`,
-          at: 'Today',
-          note: n === cur ? `Rebuilt · ${dec.covered} messages covered · ${dec.chunks} of 6 chunks` : 'Rebuilt · intermediate version',
-          chunks: `${dec.chunks} / 6 processed`,
-          citations: digestCitationCount(d),
-          model: `model-${modelVersion}`,
-          prompt: 'p3.2',
-          hash: `dec26_${shortHash(`v1.${n}:${dec.covered}`)}`,
-        });
-      }
-    }
-    const last = base[0];
-    if (last) last.current = true;
-    return base;
-  }, [d, dec.covered, dec.chunks, modelVersion]);
+  // No invented version history: the store holds one row per window, so
+  // this shows that row and nothing else.
+  const versions = useMemo(
+    () =>
+      d.generatedAt
+        ? [
+            {
+              version: d.version,
+              at: d.generatedAt.slice(0, 16).replace('T', ' '),
+              note: `${d.sections.length} section(s) · ${d.citationCount} citation(s) · ${d.messageCount} input message(s)`,
+              model: d.model ?? 'not recorded',
+              provider: d.provider ?? 'not recorded',
+              current: true,
+            },
+          ]
+        : [],
+    [d],
+  );
 
   const toTop = () => document.querySelector('main')?.scrollTo({ top: 0, behavior: 'smooth' });
 
@@ -437,10 +611,10 @@ function Reader(props: {
               {sealed ? 'sealed' : 'open'}
             </Badge>
             <Badge tone="outline" className="bg-card/65">{tz}</Badge>
-            <Badge tone="outline" className="bg-card/65">Model not connected</Badge>
+            <Badge tone="outline" className="bg-card/65">{d.model ?? 'model not recorded'}</Badge>
             <Badge tone="outline" className="bg-card/65">{d.version}</Badge>
             <Badge tone="outline" className="bg-card/65">{digestCitationCount(d)} exhibits</Badge>
-            {!sealed && building && <Badge tone="outline" className="bg-card/65">rebuild in progress</Badge>}
+            {(busy || generation?.running) && <Badge tone="outline" className="bg-card/65">generating…</Badge>}
           </div>
         </div>
       </div>
@@ -448,10 +622,10 @@ function Reader(props: {
       {/* Meta strip */}
       <Card className="grid grid-cols-5 divide-x divide-line overflow-hidden">
         <Cell label={`Window · ${tz}`} value={d.windowRange} />
-        <Cell label="Messages in index" value={`${onFile} stored`} sub="no generated digest" />
+        <Cell label="Messages in index" value={`${onFile} stored`} sub={`${d.citationCount} cited by this digest`} />
         <Cell label="Coverage starts" value={d.coverageStarts} />
-        <Cell label="Digest status" value="Not generated" sub="no model summary has run" />
-        <Cell label="Last rebuilt" value="—" sub="digest not yet generated" />
+        <Cell label="Digest status" value={sealed ? 'Sealed' : 'Open'} sub={d.model ? `written by ${d.model}` : 'no model recorded'} />
+        <Cell label="Last rebuilt" value={d.lastRebuilt} sub={d.provider ? `provider ${d.provider}` : 'provenance not recorded'} />
       </Card>
 
       {/* Stats strip */}
@@ -464,7 +638,7 @@ function Reader(props: {
 
       <div role="note" className="flex items-start gap-3 rounded-2xl border border-warn/40 bg-warn/10 px-5 py-4 text-[14px] leading-relaxed text-ink-2">
         <Info size={17} className="mt-0.5 shrink-0 text-warn" />
-        <span><span className="font-semibold text-ink">{DIGEST_BANNER}</span> Every claim below cites a real stored message — open an exhibit to read it in Chats.</span>
+        <span><span className="font-semibold text-ink">{digestBanner(true)}</span> Open an exhibit to read the cited message in Chats.</span>
       </div>
 
       <div className="grid grid-cols-12 items-start gap-5">
@@ -597,16 +771,14 @@ function Reader(props: {
       {/* Version history drawer with model_provenance */}
       <Drawer open={history} onClose={() => setHistory(false)} title="Version history & provenance" subtitle={`${d.month} ${d.year} · ${d.version} is current`} width={500}>
         <ol className="relative space-y-4 border-l border-line pl-5">
-          {!sealed && building && (
+          {(busy || generation?.running) && (
             <li className="relative rounded-xl border border-primary/25 bg-primary-soft/40 p-3.5">
               <span className="spin absolute -left-[27px] top-4 h-3 w-3 rounded-full border-2 border-primary border-t-transparent bg-card" />
               <div className="flex items-center justify-between">
-                <span className="font-mono text-sm font-semibold text-ink">{nextVersionLabel(d.version)}</span>
-                <Badge tone="soft" dot>
-                  building
-                </Badge>
+                <span className="font-mono text-sm font-semibold text-ink">rebuilding</span>
+                <Badge tone="soft" dot>running</Badge>
               </div>
-              <div className="mt-0.5 text-[13px] text-ink-2">Rebuild in progress · will cover {dec.onFile} stored messages</div>
+              <div className="mt-0.5 text-[13px] text-ink-2">A run is in progress · it will replace this open window at version +1</div>
             </li>
           )}
           {versions.map((v) => (
@@ -621,10 +793,10 @@ function Reader(props: {
               </div>
               <div className="mt-1 text-[13px] text-ink-2">{v.note}</div>
               <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-line/70 pt-2 font-mono text-[10px] text-ink-3">
-                <span className="rounded bg-card px-1.5 py-0.5">{v.model} · {v.prompt}</span>
-                <span className="rounded bg-card px-1.5 py-0.5">{v.chunks}</span>
-                <span className="rounded bg-card px-1.5 py-0.5">{v.citations} exhibits</span>
-                <span className="rounded bg-card px-1.5 py-0.5">sha {v.hash}</span>
+                <span className="rounded bg-card px-1.5 py-0.5">{v.model} · {v.provider}</span>
+                <span className="rounded bg-card px-1.5 py-0.5">{d.messageCount} input messages</span>
+                <span className="rounded bg-card px-1.5 py-0.5">{d.citationCount} exhibits</span>
+                <span className="rounded bg-card px-1.5 py-0.5">{d.sections.length} sections</span>
               </div>
             </li>
           ))}
@@ -639,7 +811,7 @@ function Reader(props: {
         open={mdOpen}
         onClose={() => setMdOpen(false)}
         title={`Export Markdown · ${d.month} ${d.year}`}
-        subtitle={`${d.version} · 7 sections · ${digestCitationCount(d)} exhibits`}
+        subtitle={`${d.version} · ${d.sections.length} sections · ${digestCitationCount(d)} exhibits`}
         width={580}
         footer={
           <div className="flex w-full items-center justify-between gap-2">
@@ -673,11 +845,6 @@ function Reader(props: {
     </div>
   );
 }
-
-const nextVersionLabel = (v: string) => {
-  const m = /^v(\d+)\.(\d+)$/.exec(v);
-  return m ? `v${m[1]}.${Number(m[2]) + 1}` : v;
-};
 
 function Cell({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
