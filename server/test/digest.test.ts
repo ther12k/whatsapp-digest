@@ -7,7 +7,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDb, runMigrations } from "../src/db";
+import { openDb, runMigrations, sha256Hex } from "../src/db";
 import { createApp } from "../src/app";
 import { currentJakartaMonth, digestProblem, generateDigest, parseSections } from "../src/digest";
 import { providerOf } from "../src/llm";
@@ -513,6 +513,41 @@ describe("stored digest surfaces: export, citation index, index-only listing", (
     expect(anon.status).toBe(401);
     const missing = await req("/api/digests/synthetic-no-such-window");
     expect(missing.res.status).toBe(404);
+  });
+
+  test("the digest Markdown export masks a bare-phone sender name and a bare-phone chat name", async () => {
+    // It did not, which leaked raw numbers into exhibit lines: the exhibit
+    // row printed sender_name verbatim, the header printed chat_name
+    // verbatim, and the filename embedded the raw JID digits. A dedicated
+    // phone-named chat with a bare-phone sender pins all three.
+    const PHONE_JID = "628999777666@s.whatsapp.net";
+    db.query("INSERT INTO chats (jid, name, is_group, backfill_done) VALUES (?, ?, 0, 1)").run(PHONE_JID, "628999777666");
+    db.query(
+      `INSERT INTO messages (id, chat_jid, sender_jid, sender_name, timestamp, content, media_type, source_account)
+       VALUES (?, ?, ?, ?, ?, ?, '', 'Synthetic account')`,
+    ).run("synthetic-phone-chat-01", PHONE_JID, PHONE_JID, "628111222333", "2024-12-05T09:00:00+07:00", "Synthetic note in a phone-named chat.");
+    stubAnswers("## Synthetic phone section\n\nA synthetic fact [M1].");
+    const run = await generateDigest(db, testConfig(dir), PHONE_JID, "2024-12");
+    expect(run.ok).toBe(true);
+    const exportRes = await req(`/api/digests/${run.windowId}?format=md&bodies=1`);
+    expect(exportRes.res.status).toBe(200);
+    // Chat name (header) and sender name (exhibit line) are hashes.
+    expect(exportRes.text).not.toContain("628999777666");
+    expect(exportRes.text).not.toContain("628111222333");
+    expect(exportRes.text).toContain(`| Chat | ${sha256Hex("628999777666")} |`);
+    expect(exportRes.text).toContain(sha256Hex("628111222333"));
+    // The filename is built from the masked chat name, not the raw JID.
+    const disposition = exportRes.res.headers.get("content-disposition") ?? "";
+    expect(disposition).toContain(sha256Hex("628999777666").slice(0, 12));
+    // Clean the shared DB back up.
+    db.query("DELETE FROM chunk_summaries WHERE window_id = ?").run(run.windowId!);
+    db.query("DELETE FROM digest_citations WHERE section_id IN (SELECT id FROM digest_sections WHERE window_id = ?)").run(run.windowId!);
+    db.query("DELETE FROM digest_sections WHERE window_id = ?").run(run.windowId!);
+    db.query("DELETE FROM model_provenance WHERE window_id = ?").run(run.windowId!);
+    db.query("DELETE FROM digest_windows WHERE id = ?").run(run.windowId!);
+    db.query("DELETE FROM digest_jobs WHERE id = ?").run(run.jobId);
+    db.query("DELETE FROM messages WHERE chat_jid = ?").run(PHONE_JID);
+    db.query("DELETE FROM chats WHERE jid = ?").run(PHONE_JID);
   });
 
   test("a month row with a window but no sections is reported as not generated", async () => {
