@@ -6,22 +6,29 @@
 // ordered candidate list; the first that answers wins and is what
 // `model_provenance` records.
 //
-// Model selection comes from the environment FIRST, then from Settings, so
-// a deployment can pin the stack without touching the database while the
-// operator can still override it in the app at runtime:
+// Model selection: the APP SETTING wins first (the operator can change the
+// stack in Settings at runtime, and the screen must never lie about a field
+// that saves but does nothing), then the ENVIRONMENT, then the built-in
+// default (MODEL_DEFAULTS). Env vars therefore apply only where the app
+// field is empty — a deployment can pin defaults without touching the DB:
 //   DIGEST_ORCHESTRATOR_MODEL  default "glm/glm-5.4"
 //   DIGEST_SUBAGENT_MODEL      default "ccs/gpt-6-luna"
 //   DIGEST_FALLBACK_MODELS     default "ccs/gpt-6-luna" (comma-separated)
 //   DIGEST_MODEL_PROVIDER      default "9router" (label when a model id has
 //                              no vendor/ prefix)
 //   DIGEST_API_BASE_URL        default "https://9router.halotec.my.id/v1"
+//   DIGEST_ALLOWED_API_HOSTS   extends the hosts the endpoint may use
+//                              (default "9router.halotec.my.id"; plain http
+//                              is allowed to loopback only, for local stubs)
 //   DIGEST_API_KEY             no default — absent means generation is off.
 //
 // Rules enforced here:
 // - No credential ever comes from the database or the repo. The API key
-//   is read from the process environment (DIGEST_API_KEY or
-//   OPENAI_API_KEY). Settings store the base URL + model names only, and
-//   the settings API refuses a value that looks like a key.
+//   is read from the process environment: DIGEST_API_KEY, or
+//   OPENAI_API_KEY only when the base URL host is api.openai.com (an
+//   unrelated key on the same machine must not be sent to a configured
+//   gateway). Settings store the base URL + model names only, and the
+//   settings API refuses a value that looks like a key.
 // - Every call has a hard timeout and a max output token cap. Nothing
 //   retries forever: a 429 quota answer at one candidate moves to the
 //   next candidate, and the run records which one answered.
@@ -32,7 +39,7 @@
 //   the run refuses to start unless the operator has explicitly enabled
 //   generation (Settings → Digest policy → Generation enabled).
 import type { AppConfig } from "./config";
-import { getSettings } from "./settings";
+import { DIGEST_MODEL_DEFAULTS, apiUrlAllowed, getSettings, storedSettings } from "./settings";
 
 export interface LlmMessage {
   role: "system" | "user";
@@ -66,15 +73,10 @@ export function looksLikeSecret(value: string): boolean {
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 4_000;
 
-/** Defaults for the decided stack. Env vars override these; Settings
- *  override the environment. */
-export const MODEL_DEFAULTS = {
-  orchestrator: "glm/glm-5.4",
-  subagent: "ccs/gpt-6-luna",
-  fallbacks: "ccs/gpt-6-luna",
-  provider: "9router",
-  baseUrl: "https://9router.halotec.my.id/v1",
-} as const;
+/** Built-in stack defaults — the same single copy the settings API uses
+ *  (see DIGEST_MODEL_DEFAULTS in settings.ts). Applied when neither the
+ *  app setting nor the environment sets a value. */
+export const MODEL_DEFAULTS = DIGEST_MODEL_DEFAULTS;
 
 function env(name: string): string | undefined {
   const v = process.env[name];
@@ -85,12 +87,25 @@ function env(name: string): string | undefined {
  *  whether the env or the app setting won. */
 export type SettingSource = "env" | "app" | "default";
 
-function pick(envName: string, appValue: string | null | undefined, fallback: string): { value: string; source: SettingSource } {
-  const fromEnv = env(envName);
+/** Resolve one digest value. The app setting wins (runtime override, and
+ *  the Settings screen stays truthful about it); the environment applies
+ *  only where the field is empty; the built-in default is last. `appValue`
+ *  is the STORED value, or undefined when nothing is stored — getSettings
+ *  would merge DEFAULT_SETTINGS and hide that difference. */
+function pick(envName: string, appValue: string | undefined, fallback: string): { value: string; source: SettingSource } {
   const fromApp = (appValue ?? "").trim();
-  if (fromEnv) return { value: fromEnv, source: "env" };
   if (fromApp) return { value: fromApp, source: "app" };
+  const fromEnv = env(envName);
+  if (fromEnv) return { value: fromEnv, source: "env" };
   return { value: fallback, source: "default" };
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
 }
 
 export interface GenerationConfig {
@@ -119,16 +134,22 @@ export type ModelRole = "primary" | "submodel";
  *  workspace. */
 export function generationConfig(db: Parameters<typeof getSettings>[0]): GenerationConfig & { problem: string | null } {
   const s = getSettings(db);
-  const apiKey = process.env.DIGEST_API_KEY ?? process.env.OPENAI_API_KEY ?? null;
+  const stored = storedSettings(db);
 
-  const orchestrator = pick("DIGEST_ORCHESTRATOR_MODEL", s.digestPrimaryModel, MODEL_DEFAULTS.orchestrator);
-  const subagent = pick("DIGEST_SUBAGENT_MODEL", s.digestSubmodelModel, MODEL_DEFAULTS.subagent);
-  const fallbacks = pick("DIGEST_FALLBACK_MODELS", s.digestFallbackModels, MODEL_DEFAULTS.fallbacks);
-  const baseUrl = pick("DIGEST_API_BASE_URL", s.digestApiBaseUrl, MODEL_DEFAULTS.baseUrl);
+  const orchestrator = pick("DIGEST_ORCHESTRATOR_MODEL", stored.digestPrimaryModel, MODEL_DEFAULTS.orchestrator);
+  const subagent = pick("DIGEST_SUBAGENT_MODEL", stored.digestSubmodelModel, MODEL_DEFAULTS.subagent);
+  const fallbacks = pick("DIGEST_FALLBACK_MODELS", stored.digestFallbackModels, MODEL_DEFAULTS.fallbacks);
+  const baseUrl = pick("DIGEST_API_BASE_URL", stored.digestApiBaseUrl, MODEL_DEFAULTS.baseUrl);
+  const resolvedBaseUrl = baseUrl.value.trim().replace(/\/+$/, "");
+  // OPENAI_API_KEY counts only for the real OpenAI host: an unrelated key
+  // on the same machine must not be sent to a configured gateway.
+  const apiKey =
+    env("DIGEST_API_KEY") ??
+    (hostOf(resolvedBaseUrl) === "api.openai.com" ? env("OPENAI_API_KEY") ?? null : null);
 
   const cfg: GenerationConfig = {
     enabled: s.digestGenerationEnabled,
-    baseUrl: baseUrl.value.trim().replace(/\/+$/, ""),
+    baseUrl: resolvedBaseUrl,
     primary: orchestrator.value,
     submodel: subagent.value || orchestrator.value,
     fallbacks: fallbacks.value
@@ -149,8 +170,18 @@ export function generationConfig(db: Parameters<typeof getSettings>[0]): Generat
   let problem: string | null = null;
   if (!cfg.enabled) problem = "Digest generation is off (Settings → Digest policy → Generation enabled).";
   else if (!cfg.baseUrl) problem = "No API base URL is set (Settings → Digest policy).";
-  else if (!cfg.primary) problem = "No orchestrator model is set.";
-  else if (!cfg.apiKey) problem = "No API key in the server environment (DIGEST_API_KEY or OPENAI_API_KEY). The app never stores the key.";
+  else {
+    // Defense in depth: the settings API already rejects a disallowed
+    // URL, and this check also covers one arriving via the environment.
+    const urlPolicy = apiUrlAllowed(cfg.baseUrl);
+    if (!urlPolicy.ok) {
+      problem = `The API base URL is not allowed (${urlPolicy.reason}). The key and message text are never sent to an unapproved host.`;
+    } else if (!cfg.primary) problem = "No orchestrator model is set.";
+    else if (!cfg.apiKey) {
+      problem =
+        "No API key in the server environment (DIGEST_API_KEY; OPENAI_API_KEY counts only when the base URL host is api.openai.com). The app never stores the key.";
+    }
+  }
   return { ...cfg, problem };
 }
 

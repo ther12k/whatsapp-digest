@@ -16,9 +16,9 @@ describe("database migrations", () => {
       let backupCalls = 0;
       const onBeforeMigrate = () => { backupCalls += 1; };
       expect(schemaVersion(db)).toBe(0);
-      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8, 9], version: 9 });
-      expect(schemaVersion(db)).toBe(9);
-      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [], version: 9 });
+      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], version: 10 });
+      expect(schemaVersion(db)).toBe(10);
+      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [], version: 10 });
       expect(backupCalls).toBe(0);
       expect((db.query("SELECT COUNT(*) AS count FROM messages").get() as { count: number }).count).toBe(0);
     } finally {
@@ -34,10 +34,15 @@ describe("database migrations", () => {
     try {
       runMigrations(db, config);
       seedSmokeFixture(db);
-      // Recreate a v6 database by removing the v7-, v8- and v9-only additions.
-      db.exec("DROP TABLE app_settings; DELETE FROM schema_migrations WHERE version IN (7, 8, 9);");
+      // Recreate a v6 database by removing the v7-, v8-, v9- and v10-only
+      // additions.
+      db.exec("DROP TABLE app_settings; DELETE FROM schema_migrations WHERE version IN (7, 8, 9, 10);");
       db.exec("ALTER TABLE media DROP COLUMN fetch_state; ALTER TABLE media DROP COLUMN error; ALTER TABLE media DROP COLUMN bytes;");
       db.exec("ALTER TABLE digest_jobs DROP COLUMN chat_jid; ALTER TABLE digest_jobs DROP COLUMN period; ALTER TABLE digest_jobs DROP COLUMN provider; ALTER TABLE digest_jobs DROP COLUMN model; ALTER TABLE digest_jobs DROP COLUMN usage_prompt_tokens; ALTER TABLE digest_jobs DROP COLUMN usage_completion_tokens;");
+      db.exec("ALTER TABLE digest_jobs DROP COLUMN attempts;");
+      db.exec("DROP INDEX IF EXISTS idx_chunk_summaries_window;");
+      db.exec("ALTER TABLE chunk_summaries DROP COLUMN window_id; ALTER TABLE chunk_summaries DROP COLUMN chunk_index; ALTER TABLE chunk_summaries DROP COLUMN chunk_start; ALTER TABLE chunk_summaries DROP COLUMN chunk_end;");
+      db.exec("ALTER TABLE chunk_summaries DROP COLUMN provider; ALTER TABLE chunk_summaries DROP COLUMN model; ALTER TABLE chunk_summaries DROP COLUMN usage_prompt_tokens; ALTER TABLE chunk_summaries DROP COLUMN usage_completion_tokens;");
       const before = db.query("SELECT id, chat_jid, content FROM messages ORDER BY id").all();
       let backupCalls = 0;
       let backupPath = "";
@@ -48,7 +53,7 @@ describe("database migrations", () => {
           backupPath = runBackup(db, config, "before-migration").path;
         },
       });
-      expect(result).toEqual({ applied: [7, 8, 9], version: 9 });
+      expect(result).toEqual({ applied: [7, 8, 9, 10], version: 10 });
       expect(backupCalls).toBe(1);
       expect(db.query("SELECT id, chat_jid, content FROM messages ORDER BY id").all()).toEqual(before);
       const backup = new Database(backupPath, { readonly: true });

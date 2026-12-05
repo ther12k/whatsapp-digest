@@ -754,7 +754,17 @@ export function createApp(config: AppConfig, db: Database) {
                 },
               });
             }
-            return { window: win, sections, provenance: provenanceFor(db, win.id) };
+            // Per-chunk model attribution for chunked months: which model
+            // wrote each chunk summary that fed the stored digest. A
+            // single-call month has no chunk rows.
+            const chunks = db
+              .query(
+                `SELECT chunk_index, chunk_start, chunk_end, provider, model,
+                        usage_prompt_tokens, usage_completion_tokens
+                 FROM chunk_summaries WHERE window_id = ? ORDER BY chunk_index`,
+              )
+              .all(win.id);
+            return { window: win, sections, provenance: provenanceFor(db, win.id), chunks };
           })
 
           // ---- media: stored files, served only behind this guard ----

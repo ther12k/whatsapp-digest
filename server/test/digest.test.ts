@@ -96,7 +96,7 @@ beforeAll(async () => {
       }
       // The app must present the key from the environment, never a DB value.
       const auth = request.headers.get("authorization");
-      if (auth !== `Bearer ${process.env.OPENAI_API_KEY}`) {
+      if (auth !== `Bearer ${process.env.DIGEST_API_KEY}`) {
         return Response.json({ error: { message: "synthetic bad key" } }, { status: 401 });
       }
       const body = (await request.json()) as {
@@ -199,7 +199,7 @@ describe("digest generation is refused until it is deliberately configured", () 
 describe("digest generation with a working provider", () => {
   beforeAll(async () => {
     // The key lives in the environment (as on the server), never in the DB.
-    process.env.OPENAI_API_KEY = "synthetic-digest-key-not-a-real-secret";
+    process.env.DIGEST_API_KEY = "synthetic-digest-key-not-a-real-secret";
     await setSettings({
       digestGenerationEnabled: true,
       digestApiBaseUrl: `http://127.0.0.1:${stub.port}/v1`,
@@ -542,5 +542,67 @@ describe("stored digest surfaces: export, citation index, index-only listing", (
     expect(row?.chat_name).toBe("Synthetic group");
     expect(row?.headings).toEqual(["Synthetic December"]);
     expect(Number(row?.sections)).toBe(1);
+  });
+
+  test("a chunked month records which model wrote each chunk and the synthesis", async () => {
+    // ~26.5k characters push the month over the 24k single-call budget, so
+    // this run takes the chunked path: per-chunk summaries with the
+    // subagent, then one synthesis with the orchestrator. A separate chat,
+    // so the shared fixture months stay untouched.
+    const CHUNK_JID = "synthetic-chunked@g.us";
+    db.query("INSERT INTO chats (jid, name, is_group, backfill_done) VALUES (?, ?, 1, 1)").run(CHUNK_JID, "Synthetic chunked group");
+    const insert = db.query(
+      `INSERT INTO messages (id, chat_jid, sender_jid, sender_name, timestamp, content, media_type, source_account)
+       VALUES (?, ?, ?, ?, ?, ?, '', 'Synthetic account')`,
+    );
+    const filler = "Synthetic prose for the chunk budget. ".repeat(40); // ~1560 chars
+    db.transaction(() => {
+      let n = 0;
+      for (const day of ["01", "06", "11"]) {
+        const perDay = day === "11" ? 5 : 6;
+        for (let i = 0; i < perDay; i++) {
+          n += 1;
+          insert.run(
+            `synthetic-chunk-${String(n).padStart(2, "0")}`, CHUNK_JID,
+            "synthetic-alice@s.whatsapp.net", "Synthetic Alice",
+            `2024-11-${day}T0${i}:00:00+07:00`,
+            `Synthetic chunk message ${n}. ${filler}`,
+          );
+        }
+      }
+    })();
+    calls.length = 0;
+    stubAnswers("## Synthetic chunk section\n\nA synthetic fact [M1].");
+    const result = await generateDigest(db, testConfig(dir), CHUNK_JID, "2024-11");
+    expect(result.ok).toBe(true);
+    // Three chunk calls with the subagent, then the synthesis pass with the
+    // orchestrator.
+    expect(calls.map((c) => c.model)).toEqual([
+      "synthetic/sub-model", "synthetic/sub-model", "synthetic/sub-model", "synthetic/primary-model",
+    ]);
+    const detail = await req(`/api/digests/${result.windowId}`);
+    expect(detail.res.status).toBe(200);
+    const chunks = detail.json?.chunks as Record<string, unknown>[];
+    expect(chunks.length).toBe(3);
+    expect(chunks.every((c) => c.model === "synthetic/sub-model")).toBe(true);
+    expect(chunks.every((c) => c.provider === "synthetic")).toBe(true);
+    expect(chunks.map((c) => c.chunk_start)).toEqual(["2024-11-01", "2024-11-06", "2024-11-11"]);
+    expect(chunks.every((c) => c.usage_prompt_tokens === 1234)).toBe(true);
+    // model_provenance stays the model that wrote the stored digest text.
+    expect(detail.json?.provenance).toMatchObject({ model: "synthetic/primary-model", provider: "synthetic" });
+    // The job keeps the ordered attempt log for the whole run.
+    const job = db.query("SELECT attempts FROM digest_jobs WHERE id = ?").get(result.jobId) as { attempts: string };
+    const attempts = JSON.parse(job.attempts) as { role: string; model: string; ok: boolean }[];
+    expect(attempts.map((a) => a.role)).toEqual(["submodel", "submodel", "submodel", "primary"]);
+    expect(attempts.every((a) => a.ok && a.model.length > 0)).toBe(true);
+    // Clean the shared DB back up.
+    db.query("DELETE FROM chunk_summaries WHERE window_id = ?").run(result.windowId!);
+    db.query("DELETE FROM digest_citations WHERE section_id IN (SELECT id FROM digest_sections WHERE window_id = ?)").run(result.windowId!);
+    db.query("DELETE FROM digest_sections WHERE window_id = ?").run(result.windowId!);
+    db.query("DELETE FROM model_provenance WHERE window_id = ?").run(result.windowId!);
+    db.query("DELETE FROM digest_windows WHERE id = ?").run(result.windowId!);
+    db.query("DELETE FROM digest_jobs WHERE id = ?").run(result.jobId);
+    db.query("DELETE FROM messages WHERE chat_jid = ?").run(CHUNK_JID);
+    db.query("DELETE FROM chats WHERE jid = ?").run(CHUNK_JID);
   });
 });

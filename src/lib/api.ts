@@ -242,6 +242,18 @@ export type ApiDigestDetail = {
     input_message_count: number;
     generated_at: string | null;
   } | null;
+  /** Per-chunk model attribution (chunked months only). The digest text is
+   *  the synthesis pass; these say which model wrote each chunk summary
+   *  feeding it, so mixed-model runs stay auditable. */
+  chunks: {
+    chunk_index: number | null;
+    chunk_start: string | null;
+    chunk_end: string | null;
+    provider: string | null;
+    model: string | null;
+    usage_prompt_tokens: number | null;
+    usage_completion_tokens: number | null;
+  }[];
 };
 
 export type ApiDigests = {

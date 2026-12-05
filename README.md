@@ -281,9 +281,17 @@ reason:
 
 Model names are configuration, not code: `DIGEST_ORCHESTRATOR_MODEL`,
 `DIGEST_SUBAGENT_MODEL`, `DIGEST_FALLBACK_MODELS`, `DIGEST_MODEL_PROVIDER`
-and `DIGEST_API_BASE_URL` (defaults in `.env.example`), overridable at
-runtime in Settings → Digest policy. The environment wins over the app
-setting, and every digest records the model that actually answered.
+and `DIGEST_API_BASE_URL` (defaults in `.env.example`). Resolution order
+is **app setting → environment → built-in default**: what is saved in
+Settings → Digest policy always wins, a `DIGEST_*` env var applies only
+while the matching field is empty, and `/api/digests` reports which source
+won per field (`generation.sources`). The base URL is restricted to
+allowlisted https hosts (`DIGEST_ALLOWED_API_HOSTS`, default
+`9router.halotec.my.id`; plain http to loopback only) because the key and
+the month's message text are sent there. Every digest records the model
+that answered: `model_provenance` for the stored text, per-chunk
+attribution on `chunk_summaries`, and the full attempt log (including
+fallbacks) on `digest_jobs.attempts`.
 
 ## Framework version (Elysia 2 RC)
 
@@ -312,13 +320,18 @@ What the upgrade changed in this codebase:
   `typescript` as peer dependencies; they are installed explicitly so
   `bun install --frozen-lockfile` in CI resolves them.
 
-Rollback, if the RC misbehaves: revert this branch's merge commit and
-`bun install --frozen-lockfile` restores the 1.4.32 tree.
+Rollback, if the RC misbehaves: revert commit `e362a1f` ("Upgrade backend
+to Elysia 2.0.0-rc.7", merged via `2ca6a3a` — it is the only commit that
+touches `server/package.json`'s elysia line), then `cd server &&
+bun install --frozen-lockfile`, `npm run build`, and redeploy the bundle.
+That restores the 1.4.32 tree. This procedure has **not** been rehearsed
+on a throwaway host yet — treat it as an untested path while production
+runs an RC.
 
 ## Status
 
 **Deployment status recorded on 2026-12-05:** backend v0.1.0 on ther12k
-(`wac.service`, port 3002, schema v9), verified live by `curl` and a real
+(`wac.service`, port 3002, schema v10), verified live by `curl` and a real
 login. Single store: `history.db` holds messages, media metadata, digests,
 jobs, and settings, with media files on disk next to it under
 `server/data/media/` (never inside the `.db`). Server-side masked exports
@@ -355,8 +368,9 @@ backup/download; a daily cron still needs operator approval.**
   only with Settings → Digest policy → "Generation enabled". The model set
   (orchestrator, submodel, fallbacks) and the API base URL are settings —
   changeable without a redeploy; the API key is a server environment
-  variable (`DIGEST_API_KEY` or `OPENAI_API_KEY`), never stored in the
-  database or sent to the browser. Every stored digest records the model
+  variable (`DIGEST_API_KEY`; `OPENAI_API_KEY` counts only when the base
+  URL host is `api.openai.com`), never stored in the database or sent to
+  the browser. Every stored digest records the model
   that actually answered (`model_provenance`), its prompt version, input
   message count, and the provider's own token usage. Refusals are explicit:
   generation off, no key, no messages, input over the 60 000-character cap,

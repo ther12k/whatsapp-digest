@@ -1,7 +1,7 @@
 # Prod status
 
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
-unit), schema **v9**, **Elysia 2.0.0-rc.7** (release candidate, pinned
+unit), schema **v10**, **Elysia 2.0.0-rc.7** (release candidate, pinned
 exactly; npm `latest` is still the 1.4.32 stable line). Last verified
 **2026-12-05** (live `curl` + login):
 
@@ -60,14 +60,23 @@ exactly; npm `latest` is still the 1.4.32 stable line). Last verified
 **Implemented; off by default and never scheduled.** A run happens only
 when an operator POSTs `/api/digests/generate` (or clicks Generate in a
 month reader), and only with Settings → Digest policy → "Generation
-enabled". The orchestrator model, submodel, fallbacks and API base URL are
-settings (changeable without a redeploy); the API key is the server
-environment variable `DIGEST_API_KEY`/`OPENAI_API_KEY` and is never stored
-in `history.db` or sent to the browser.
+enabled". Model resolution is **app setting → environment → built-in
+default**: what is saved in Settings always wins, a `DIGEST_*` env var
+applies only while the matching field is empty, and `/api/digests` reports
+which source won per field. The base URL is restricted to allowlisted
+https hosts (`DIGEST_ALLOWED_API_HOSTS`, default `9router.halotec.my.id`;
+plain http to loopback only) because the API key and the month's message
+text are sent there. The key is the server environment variable
+`DIGEST_API_KEY` (`OPENAI_API_KEY` counts only when the base URL host is
+`api.openai.com`) and is never stored in `history.db` or sent to the
+browser.
 
 - A stored digest records the model that actually answered, its provider,
   the prompt version, the input message count, and the provider's own token
-  usage (`model_provenance`, `digest_jobs`).
+  usage (`model_provenance`, `digest_jobs`). A chunked month additionally
+  records which model wrote each chunk summary (`chunk_summaries`) and
+  keeps the ordered log of every model attempt, including fallbacks
+  (`digest_jobs.attempts`).
 - Citations resolve to stored message ids of that chat and month. A
   reference outside the input is dropped; with `citationsRequired` on, a
   section left with no valid citation is dropped. Refusals store nothing:
@@ -123,9 +132,12 @@ Both stored digests are **real model summaries**, not placeholders:
 
 ## Test layers
 
-1. `cd server && bun test` — 85 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 96 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
-2. `npx playwright test --config playwright.config.ts` — 9 pass. Loopback,
+2. `npx playwright test --config playwright.config.ts` — 9 pass, and each
+   test also passes in isolation (`-g <name>`): setup happens once in
+   `beforeAll` through the API, every test gets its own page fixture, and
+   the smoke backend removes its temp directory on shutdown. Loopback,
    synthetic fixtures, real backend + built bundle in Chromium.
 3. `DIGEST_LIVE_TEST=1 … bun test test/live-digest.test.ts` — opt-in only,
    real 9Router, never in CI.

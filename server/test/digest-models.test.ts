@@ -5,13 +5,20 @@
 // A live-9Router test is a separate, opt-in file (see live-digest.test.ts).
 //
 // What this file pins:
-//   (a) DIGEST_ORCHESTRATOR_MODEL / DIGEST_SUBAGENT_MODEL / DIGEST_FALLBACK_MODELS
-//       change the model actually called, and the app setting overrides the
-//       environment (env first, then app, then the built-in default);
+//   (a) model resolution is app setting → environment → built-in default:
+//       a DIGEST_ORCHESTRATOR_MODEL / DIGEST_SUBAGENT_MODEL /
+//       DIGEST_FALLBACK_MODELS env var applies only while the matching app
+//       field is empty, the app setting overrides the environment (the
+//       Settings screen must stay truthful), and `sources` reports which
+//       one won ("default" on a fresh database, never "app");
 //   (b) an orchestrator that fails falls through to the next model in the
 //       chain and the run records the one that answered;
 //   (c) every citation resolves to a message id that exists in that chat and
-//       month — an invented id can never be stored.
+//       month — an invented id can never be stored;
+//   (d) key handling: a blank/whitespace DIGEST_API_KEY is no key,
+//       OPENAI_API_KEY counts only for api.openai.com;
+//   (e) the base URL is restricted to allowlisted https hosts (loopback
+//       http for stubs), enforced at PUT and again at generation time.
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -55,9 +62,15 @@ const ENV_KEYS = [
   "DIGEST_FALLBACK_MODELS",
   "DIGEST_MODEL_PROVIDER",
   "DIGEST_API_BASE_URL",
+  "DIGEST_ALLOWED_API_HOSTS",
 ] as const;
 
+// Key variables are set once in beforeAll and must survive beforeEach,
+// so they are saved/restored around the file instead.
+const SECRET_ENV_KEYS = ["DIGEST_API_KEY", "OPENAI_API_KEY"] as const;
+
 const savedEnv: Record<string, string | undefined> = {};
+const savedSecrets: Record<string, string | undefined> = {};
 
 function clearEnv() {
   for (const k of ENV_KEYS) delete process.env[k];
@@ -82,6 +95,7 @@ async function req(path: string, opts: RequestInit = {}) {
  *  from "no digest" for that chat+month. */
 function dropWindow(windowId: string | null) {
   if (!windowId) return;
+  db.query("DELETE FROM chunk_summaries WHERE window_id = ?").run(windowId);
   db.query("DELETE FROM digest_citations WHERE section_id IN (SELECT id FROM digest_sections WHERE window_id = ?)").run(windowId);
   db.query("DELETE FROM digest_sections WHERE window_id = ?").run(windowId);
   db.query("DELETE FROM model_provenance WHERE window_id = ?").run(windowId);
@@ -109,8 +123,9 @@ beforeAll(async () => {
   });
 
   for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
+  for (const k of SECRET_ENV_KEYS) savedSecrets[k] = process.env[k];
   // The key is read from the environment only, as in production.
-  process.env.OPENAI_API_KEY = "synthetic-env-key-not-a-real-secret";
+  process.env.DIGEST_API_KEY = "synthetic-env-key-not-a-real-secret";
 
   dir = mkdtempSync(join(tmpdir(), "wd-envmodel-"));
   const config = testConfig(dir);
@@ -140,6 +155,10 @@ afterAll(() => {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k];
   }
+  for (const k of SECRET_ENV_KEYS) {
+    if (savedSecrets[k] === undefined) delete process.env[k];
+    else process.env[k] = savedSecrets[k];
+  }
   try {
     app?.stop();
   } finally {
@@ -155,6 +174,10 @@ afterAll(() => {
 beforeEach(() => {
   calls = [];
   clearEnv();
+  // A known key state per test, so a key-focused test that fails cannot
+  // cascade a missing key into every later test in the file.
+  process.env.DIGEST_API_KEY = "synthetic-env-key-not-a-real-secret";
+  delete process.env.OPENAI_API_KEY;
   // Reset every model/value setting so no earlier test leaks into this one.
   putSettings(db, {
     digestGenerationEnabled: true,
@@ -173,8 +196,8 @@ beforeEach(() => {
   });
 });
 
-describe("model configuration: environment, then app setting, then default", () => {
-  test("with nothing set, the built-in defaults apply", () => {
+describe("model configuration: app setting, then environment, then default", () => {
+  test("with nothing set, the built-in defaults apply and the source is 'default'", () => {
     putSettings(db, {
       digestPrimaryModel: "",
       digestSubmodelModel: "",
@@ -189,15 +212,33 @@ describe("model configuration: environment, then app setting, then default", () 
     expect(cfg.sources).toMatchObject({ orchestrator: "default", subagent: "default", fallbacks: "default" });
   });
 
-  test("env vars set the model list and win over the app setting", () => {
-    process.env.DIGEST_ORCHESTRATOR_MODEL = "env/orch-model";
-    process.env.DIGEST_SUBAGENT_MODEL = "env/sub-model";
-    process.env.DIGEST_FALLBACK_MODELS = "env/fb-1, env/fb-2";
+  test("the app setting wins over the environment — the screen must stay truthful", () => {
+    process.env.DIGEST_ORCHESTRATOR_MODEL = "env/orch-loses";
+    process.env.DIGEST_SUBAGENT_MODEL = "env/sub-loses";
+    process.env.DIGEST_FALLBACK_MODELS = "env/fb-loses";
     process.env.DIGEST_MODEL_PROVIDER = "env-provider";
     putSettings(db, {
       digestPrimaryModel: "app/orch-model",
       digestSubmodelModel: "app/sub-model",
       digestFallbackModels: "app/fb",
+      digestApiBaseUrl: `http://127.0.0.1:${stub.port}/v1`,
+    });
+    const cfg = generationConfig(db);
+    expect(cfg.primary).toBe("app/orch-model");
+    expect(cfg.submodel).toBe("app/sub-model");
+    expect(cfg.fallbacks).toEqual(["app/fb"]);
+    expect(cfg.sources).toMatchObject({ orchestrator: "app", subagent: "app", fallbacks: "app" });
+  });
+
+  test("env vars apply when the app setting is empty", () => {
+    process.env.DIGEST_ORCHESTRATOR_MODEL = "env/orch-model";
+    process.env.DIGEST_SUBAGENT_MODEL = "env/sub-model";
+    process.env.DIGEST_FALLBACK_MODELS = "env/fb-1, env/fb-2";
+    process.env.DIGEST_MODEL_PROVIDER = "env-provider";
+    putSettings(db, {
+      digestPrimaryModel: "",
+      digestSubmodelModel: "",
+      digestFallbackModels: "",
       digestApiBaseUrl: `http://127.0.0.1:${stub.port}/v1`,
     });
     const cfg = generationConfig(db);
@@ -208,38 +249,42 @@ describe("model configuration: environment, then app setting, then default", () 
     expect(cfg.sources).toMatchObject({ orchestrator: "env", subagent: "env", fallbacks: "env" });
   });
 
-  test("an app setting wins when the env var is absent", () => {
+  test("the app setting is the model actually called, recorded in the run", async () => {
+    process.env.DIGEST_ORCHESTRATOR_MODEL = "env/orch-loses";
+    process.env.DIGEST_SUBAGENT_MODEL = "env/sub-loses";
+    process.env.DIGEST_FALLBACK_MODELS = "env/fb-loses";
     putSettings(db, {
-      digestPrimaryModel: "app/orch-model",
-      digestSubmodelModel: "app/sub-model",
-      digestFallbackModels: "app/fb",
+      digestPrimaryModel: "app/wins",
       digestApiBaseUrl: `http://127.0.0.1:${stub.port}/v1`,
     });
-    const cfg = generationConfig(db);
-    expect(cfg.primary).toBe("app/orch-model");
-    expect(cfg.fallbacks).toEqual(["app/fb"]);
-    expect(cfg.sources.orchestrator).toBe("app");
+    const result = await generateDigest(db, testConfig(dir), GROUP_JID, "2024-12");
+    expect(result.ok).toBe(true);
+    expect(calls.map((c) => c.model)).toEqual(["app/wins"]);
+    expect(result.model).toBe("app/wins");
+    const prov = db
+      .query("SELECT provider, model FROM model_provenance WHERE window_id = ?")
+      .get(result.windowId!) as { provider: string; model: string };
+    expect(prov.model).toBe("app/wins");
+    expect(prov.provider).toBe("app");
+    dropWindow(result.windowId);
   });
 
-  test("the env override is the model actually called, recorded in the run", async () => {
+  test("an env var is the model actually called while the app field is empty", async () => {
     process.env.DIGEST_ORCHESTRATOR_MODEL = "env/orch-only";
-    process.env.DIGEST_SUBAGENT_MODEL = "env/sub-only";
-    process.env.DIGEST_FALLBACK_MODELS = "env/fb-only";
     putSettings(db, {
-      digestPrimaryModel: "app/should-not-be-used",
+      digestPrimaryModel: "",
       digestApiBaseUrl: `http://127.0.0.1:${stub.port}/v1`,
     });
     const result = await generateDigest(db, testConfig(dir), GROUP_JID, "2024-12");
     expect(result.ok).toBe(true);
     expect(calls.map((c) => c.model)).toEqual(["env/orch-only"]);
-    expect(result.model).toBe("env/orch-only");
     const prov = db
       .query("SELECT provider, model FROM model_provenance WHERE window_id = ?")
       .get(result.windowId!) as { provider: string; model: string };
     expect(prov.model).toBe("env/orch-only");
-    // A bare id takes the configured gateway label, not a hard-coded one.
+    // A prefixed id takes its own vendor segment as the provider label.
     expect(prov.provider).toBe("env");
-    // Clean up the window so later describe blocks see a fresh month.
+    expect(generationConfig(db).sources.orchestrator).toBe("env");
     dropWindow(result.windowId);
   });
 });
@@ -333,6 +378,85 @@ describe("citation integrity", () => {
       .all(result.windowId!) as { body_md: string }[];
     expect(body.some((b) => b.body_md.includes("M99"))).toBe(false);
     dropWindow(result.windowId);
+  });
+});
+
+describe("API key handling", () => {
+  test("a blank or whitespace DIGEST_API_KEY is no key at all", () => {
+    delete process.env.OPENAI_API_KEY;
+    process.env.DIGEST_API_KEY = "";
+    let cfg = generationConfig(db);
+    expect(cfg.apiKey).toBeNull();
+    expect(cfg.problem).toContain("No API key");
+    process.env.DIGEST_API_KEY = "   ";
+    cfg = generationConfig(db);
+    expect(cfg.apiKey).toBeNull();
+    expect(cfg.problem).not.toBeNull();
+    process.env.DIGEST_API_KEY = "synthetic-env-key-not-a-real-secret";
+  });
+
+  test("an unrelated OPENAI_API_KEY is not sent to a non-OpenAI gateway", () => {
+    delete process.env.DIGEST_API_KEY;
+    process.env.OPENAI_API_KEY = "synthetic-openai-key-not-a-real-secret";
+    // The stored base URL here is the loopback stub, not api.openai.com.
+    const cfg = generationConfig(db);
+    expect(cfg.apiKey).toBeNull();
+    expect(cfg.problem).toContain("No API key");
+    expect(cfg.problem).toContain("api.openai.com");
+  });
+
+  test("OPENAI_API_KEY counts only when the base URL host is api.openai.com", () => {
+    delete process.env.DIGEST_API_KEY;
+    process.env.OPENAI_API_KEY = "synthetic-openai-key-not-a-real-secret";
+    // api.openai.com is not on the default allowlist, so this deployment
+    // extends it — as a real OpenAI-keyed deployment would.
+    process.env.DIGEST_ALLOWED_API_HOSTS = "api.openai.com";
+    putSettings(db, { digestApiBaseUrl: "https://api.openai.com/v1" });
+    expect(generationConfig(db).apiKey).toBe("synthetic-openai-key-not-a-real-secret");
+    process.env.DIGEST_API_KEY = "synthetic-env-key-not-a-real-secret";
+    // DIGEST_API_KEY wins when both are set.
+    expect(generationConfig(db).apiKey).toBe("synthetic-env-key-not-a-real-secret");
+  });
+});
+
+describe("base URL policy", () => {
+  test("PUT rejects a remote plain-http URL, an unlisted https host, and junk", async () => {
+    for (const url of ["http://evil.example.com/v1", "https://unlisted.example.com/v1", "not a url"]) {
+      const { res, json } = await req("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ digestApiBaseUrl: url }),
+      });
+      expect(res.status).toBe(200);
+      expect((json as { ignored: string[] }).ignored).toContain("digestApiBaseUrl");
+    }
+    // The stub URL is still what is stored.
+    const cfg = generationConfig(db);
+    expect(cfg.baseUrl).toContain("127.0.0.1");
+    expect(cfg.problem).toBeNull();
+  });
+
+  test("a disallowed URL arriving via the environment refuses generation", () => {
+    // The app field must be empty, or it would win over the env var.
+    putSettings(db, { digestApiBaseUrl: "" });
+    process.env.DIGEST_API_BASE_URL = "https://unlisted.example.com/v1";
+    const cfg = generationConfig(db);
+    expect(cfg.sources.baseUrl).toBe("env");
+    expect(cfg.problem).toContain("not allowed");
+  });
+
+  test("DIGEST_ALLOWED_API_HOSTS extends the allowlist without a redeploy", () => {
+    putSettings(db, { digestApiBaseUrl: "" });
+    process.env.DIGEST_API_BASE_URL = "https://unlisted.example.com/v1";
+    process.env.DIGEST_ALLOWED_API_HOSTS = "unlisted.example.com";
+    const cfg = generationConfig(db);
+    expect(cfg.baseUrl).toBe("https://unlisted.example.com/v1");
+    expect(cfg.problem).toBeNull();
+  });
+
+  test("plain http to loopback stays allowed for local stubs", () => {
+    const cfg = generationConfig(db);
+    expect(cfg.baseUrl).toContain("http://127.0.0.1");
+    expect(cfg.problem).toBeNull();
   });
 });
 
