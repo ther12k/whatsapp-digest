@@ -16,9 +16,9 @@ describe("database migrations", () => {
       let backupCalls = 0;
       const onBeforeMigrate = () => { backupCalls += 1; };
       expect(schemaVersion(db)).toBe(0);
-      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7], version: 7 });
-      expect(schemaVersion(db)).toBe(7);
-      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [], version: 7 });
+      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8], version: 8 });
+      expect(schemaVersion(db)).toBe(8);
+      expect(runMigrations(db, config, { onBeforeMigrate })).toEqual({ applied: [], version: 8 });
       expect(backupCalls).toBe(0);
       expect((db.query("SELECT COUNT(*) AS count FROM messages").get() as { count: number }).count).toBe(0);
     } finally {
@@ -34,8 +34,9 @@ describe("database migrations", () => {
     try {
       runMigrations(db, config);
       seedSmokeFixture(db);
-      // Recreate a v6 database by removing the empty v7-only settings table.
-      db.exec("DROP TABLE app_settings; DELETE FROM schema_migrations WHERE version = 7;");
+      // Recreate a v6 database by removing the v7- and v8-only additions.
+      db.exec("DROP TABLE app_settings; DELETE FROM schema_migrations WHERE version IN (7, 8);");
+      db.exec("ALTER TABLE media DROP COLUMN fetch_state; ALTER TABLE media DROP COLUMN error; ALTER TABLE media DROP COLUMN bytes;");
       const before = db.query("SELECT id, chat_jid, content FROM messages ORDER BY id").all();
       let backupCalls = 0;
       let backupPath = "";
@@ -46,7 +47,7 @@ describe("database migrations", () => {
           backupPath = runBackup(db, config, "before-migration").path;
         },
       });
-      expect(result).toEqual({ applied: [7], version: 7 });
+      expect(result).toEqual({ applied: [7, 8], version: 8 });
       expect(backupCalls).toBe(1);
       expect(db.query("SELECT id, chat_jid, content FROM messages ORDER BY id").all()).toEqual(before);
       const backup = new Database(backupPath, { readonly: true });

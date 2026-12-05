@@ -38,11 +38,14 @@ interface FixtureMessage {
 
 // Eight group messages across two months, with one tied timestamp across
 // a pagination boundary; one direct-chat message tests chat isolation.
+// Message 04 carries a bare phone number as its display name: WhatsApp
+// shows the raw number until a push name is set, and exports must hash
+// it instead of printing it.
 const GROUP_MESSAGES: FixtureMessage[] = [
   { id: "synthetic-group-01", senderJid: ALICE_JID, senderName: "Synthetic Alice", timestamp: "2024-11-01T09:00:00+07:00", content: "fixtureterm: synthetic project note." },
   { id: "synthetic-group-02", senderJid: BOB_JID, senderName: "Synthetic Bob", timestamp: "2024-11-02T09:00:00+07:00", content: "Synthetic invite\nMeeting ID: 000 0000 0000\nPasscode: FAKE-PASSCODE-FIXTURE\nhttps://example.invalid/join?pwd=FAKE-URL-PASSCODE" },
   { id: "synthetic-group-03", senderJid: ALICE_JID, senderName: "Synthetic Alice", timestamp: "2024-11-03T09:00:00+07:00", content: "Synthetic message three." },
-  { id: "synthetic-group-04", senderJid: BOB_JID, senderName: "Synthetic Bob", timestamp: "2024-11-04T09:00:00+07:00", content: "fixtureterm: synthetic status." },
+  { id: "synthetic-group-04", senderJid: BOB_JID, senderName: "628123456789", timestamp: "2024-11-04T09:00:00+07:00", content: "fixtureterm: synthetic status." },
   { id: "synthetic-group-05", senderJid: ALICE_JID, senderName: "Synthetic Alice", timestamp: "2024-12-01T09:00:00+07:00", content: "Synthetic December update." },
   { id: "synthetic-group-06", senderJid: BOB_JID, senderName: "Synthetic Bob", timestamp: "2024-12-01T09:00:00+07:00", content: "Synthetic message with the same timestamp." },
   { id: "synthetic-group-07", senderJid: ALICE_JID, senderName: "Synthetic Alice", timestamp: "2024-12-03T09:00:00+07:00", content: "Synthetic token: FAKE-TOKEN-VALUE" },

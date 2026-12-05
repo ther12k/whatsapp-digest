@@ -6,6 +6,7 @@ import { useUI } from '@/lib/ui';
 import { PageHeader } from '@/components/layout/Topbar';
 import { Badge, Card, CardLabel, EmptyState, Highlight, Kbd, ParticipantAvatar, Segmented, Select } from '@/components/ui/primitives';
 import { CITED, DIGESTS, fmtBytes, kindLabel, type Message } from '@/data';
+import { mediaStateLabel } from '@/components/shared/MediaFile';
 import { useLive } from '@/lib/live';
 import { fmtDay } from '@/lib/utils';
 
@@ -326,7 +327,7 @@ export function Search({ params }: { params: Record<string, string> }) {
                               <span className="whitespace-pre-wrap"><Highlight text={m.body} query={q} /></span>
                             ) : (
                               <span className="text-ink-2">
-                                {kindLabel(m)} attachment · <span className="font-medium text-ink"><Highlight text={m.filename} query={q} /></span> · {fmtBytes(m.fileLength)} — Media file not yet downloaded — metadata only
+                                {kindLabel(m)} attachment · <span className="font-medium text-ink"><Highlight text={m.filename} query={q} /></span> · {fmtBytes(m.fileLength)} — {mediaStateLabel(m)}
                               </span>
                             )}
                           </div>

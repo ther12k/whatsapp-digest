@@ -16,7 +16,7 @@ export type Layer = {
   tables: TableDef[];
 };
 
-/** 23 registered tables in 3 layers (schema v3 register + migrations 0006–0007). Row counts shown in the UI always come from GET /api/schema, never from this file. */
+/** 23 registered tables in 3 layers (schema v3 register + migrations 0006–0008). Row counts shown in the UI always come from GET /api/schema, never from this file. */
 export const LAYERS: Layer[] = [
   {
     id: 'raw', name: 'Raw history', tag: 'Live · GOWA-history', tagTone: 'live',
@@ -26,7 +26,7 @@ export const LAYERS: Layer[] = [
       { name: 'chats', rows: 'live', note: 'Tracked groups and direct chats.', columns: [['id', 'text pk (hashed JID)'], ['kind', 'group | direct'], ['name', 'text'], ['participants_count', 'integer'], ['window_start', 'text'], ['policy', 'text']], keys: 'id' },
       { name: 'participants', rows: 'per chat', note: 'Members per chat; identifiers are hashed.', columns: [['chat_id', 'text fk'], ['jid_hash', 'text'], ['display_name', 'text'], ['initials', 'text'], ['first_seen', 'text'], ['last_seen', 'text']], keys: 'chat_id, jid_hash' },
       { name: 'messages', rows: 'dedup by id', note: 'Stored exactly as received; never edited.', columns: [['id', 'text pk'], ['chat_id', 'text fk'], ['sender_jid_hash', 'text'], ['ts', 'text'], ['kind', 'text | photo | media'], ['body', 'text null'], ['media_hash', 'text null'], ['content_hash', 'text'], ['chunk', 'integer'], ['created_at', 'integer']], keys: 'id' },
-      { name: 'media', rows: 'metadata only', note: 'Media objects by filename, type and size — metadata only.', columns: [['id', 'text pk'], ['message_id', 'text fk'], ['kind', 'text'], ['sha256', 'text'], ['bytes', 'integer'], ['mime', 'text'], ['fetched_at', 'integer null'], ['fetch_state', 'text']], keys: 'id' },
+      { name: 'media', rows: 'file state', note: 'Stored media files (migration 0008): fetch_state, byte count, mime and the on-disk path. Files live under data/media, never inside the .db.', columns: [['message_id', 'text pk'], ['mime', 'text'], ['local_path', 'text'], ['downloaded_at', 'text'], ['fetch_state', 'text'], ['error', 'text'], ['bytes', 'integer']], keys: 'message_id' },
       { name: 'sync_state', rows: 'per chat', note: 'Pull checkpoint per chat.', columns: [['chat_id', 'text pk'], ['last_cursor', 'text'], ['last_pull_at', 'integer'], ['lease_id', 'text null'], ['overlap_hours', 'integer default 24']], keys: 'chat_id' },
       { name: 'messages_fts', rows: 'FTS5 index', note: 'Local full-text index over stored message text.', columns: [['body', 'text indexed'], ['message_id', 'text unindexed']], keys: 'content = messages' },
     ],
@@ -50,7 +50,7 @@ export const LAYERS: Layer[] = [
     tables: [
       { name: 'worker_leases', rows: 'per worker', note: 'One lease per worker; expires and renews.', columns: [['id', 'text pk'], ['worker', 'text'], ['acquired_at', 'integer'], ['expires_at', 'integer'], ['heartbeat_at', 'integer']], keys: 'id' },
       { name: 'inventory_snapshots', rows: 'per chat', note: 'Chat inventory checks.', columns: [['id', 'text pk'], ['chat_id', 'text fk'], ['seen_at', 'integer'], ['miss_count', 'integer']], keys: 'id' },
-      { name: 'reconciliation_runs', rows: 'not run', note: 'Ledger hash checks per window. Simulated in this prototype — no run has happened.', columns: [['id', 'text pk'], ['window_id', 'text fk'], ['chunks_ok', 'integer'], ['chunks_total', 'integer'], ['ran_at', 'integer'], ['result', 'text']], keys: 'id' },
+      { name: 'reconciliation_runs', rows: 'not run', note: 'Ledger hash checks per digest window (migration 0004). No reconciliation run has happened — the table is empty.', columns: [['id', 'text pk'], ['window_id', 'text fk'], ['chunks_ok', 'integer'], ['chunks_total', 'integer'], ['ran_at', 'integer'], ['result', 'text']], keys: 'id' },
       { name: 'policy_exclusions', rows: 'local only', note: 'Chats or ranges never summarized.', columns: [['id', 'text pk'], ['chat_id', 'text fk'], ['rule', 'text'], ['reason', 'text'], ['created_at', 'integer']], keys: 'id' },
       { name: 'model_provenance', rows: 'per digest', note: 'Model and prompt used for each digest version.', columns: [['id', 'text pk'], ['window_id', 'text fk'], ['version', 'text'], ['model', 'text'], ['prompt_version', 'text'], ['created_at', 'integer']], keys: 'id' },
       { name: 'ops_log', rows: 'hashed JIDs', note: 'Append-only operations log (the Logbook).', columns: [['id', 'text pk'], ['ts', 'integer'], ['kind', 'text'], ['title', 'text'], ['detail', 'text'], ['actor', 'text']], keys: 'id' },
@@ -62,7 +62,7 @@ export const LAYERS: Layer[] = [
 ];
 
 export const PIPELINE = [
-  { id: 'gowa', label: 'GOWA source', sub: 'read-only · 5 calls' },
+  { id: 'gowa', label: 'GOWA source', sub: 'read-only · 6 calls' },
   { id: 'raw', label: 'Raw history', sub: '7 tables' },
   { id: 'pipeline', label: 'Digest pipeline', sub: '7 tables · leased' },
   { id: 'output', label: 'Cited output', sub: '2 windows · 7 sections' },

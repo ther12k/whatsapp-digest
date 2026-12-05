@@ -24,6 +24,8 @@ import { PageHeader } from '@/components/layout/Topbar';
 import { Badge, Button, Card, CardLabel, ChatAvatar, EmptyState, Highlight, Input, ParticipantAvatar, Popover, Segmented, Select } from '@/components/ui/primitives';
 import { TimelineScrubber } from '@/components/shared/Charts';
 import { CITED, fmtBytes, kindLabel, type Message } from '@/data';
+import { MediaFileCard, MediaLightbox, canOpenMedia, mediaStateLabel } from '@/components/shared/MediaFile';
+import { objectUrlFor } from '@/lib/api';
 import { useLive } from '@/lib/live';
 import { TODAY, fmtDay, fmtDayShort, relDay } from '@/lib/utils';
 
@@ -52,6 +54,7 @@ export function Chats({ params }: { params: Record<string, string> }) {
   const [flashDay, setFlashDay] = useState<string | null>(null);
   const [jumpOpen, setJumpOpen] = useState(false);
   const [rosterOpen, setRosterOpen] = useState(false);
+  const [lightbox, setLightbox] = useState<Message | null>(null);
   const jumpRef = useRef<HTMLDivElement>(null);
   useClickOutside(jumpRef, () => setJumpOpen(false), jumpOpen);
 
@@ -256,7 +259,11 @@ export function Chats({ params }: { params: Record<string, string> }) {
                         )}
                       </div>
                       <div className="truncate text-xs text-ink-3">
-                        {c.kind === 'group' ? `${c.participants ?? 0} participants · ${chatMessages.length} messages · ${firstDay ? `${fmtDayShort(firstDay)} — ${fmtDayShort(lastDay)}` : 'no stored messages'}` : 'Direct · stored only, no messages on file'}
+                        {c.kind === 'group'
+                          ? `${c.participants ?? 0} participants · ${chatMessages.length} messages · ${firstDay ? `${fmtDayShort(firstDay)} — ${fmtDayShort(lastDay)}` : 'no stored messages'}`
+                          : c.messageCount === 0
+                            ? 'Empty · no messages stored, not backfilled'
+                            : `Direct · stored only · ${c.messageCount} message${c.messageCount === 1 ? '' : 's'}`}
                       </div>
                     </div>
                   </button>
@@ -278,9 +285,9 @@ export function Chats({ params }: { params: Record<string, string> }) {
                 <div>
                   <div className="flex items-center gap-2">
                     <span className="text-[15px] font-semibold text-ink">{chat.name}</span>
-                    <Badge tone="muted">Direct · metadata_only</Badge>
+                    <Badge tone="muted">Empty · not backfilled</Badge>
                   </div>
-                  <div className="text-xs text-ink-3">Tracked in inventory_snapshots · excluded from message storage & digests</div>
+                  <div className="text-xs text-ink-3">Row exists in chats · no messages stored · excluded from digests</div>
                 </div>
               </div>
               <Button size="sm" iconRight={<ArrowRight size={13} />} onClick={() => setChatId('m2mpd')}>
@@ -457,7 +464,7 @@ export function Chats({ params }: { params: Record<string, string> }) {
 
               <div className="dot-grid min-h-0 flex-1 overflow-y-auto bg-bg/50 px-5 py-3">
                 {tab === 'media' ? (
-                  <MediaGrid msgs={filtered} onOpen={(m) => openExhibit(m.gid, { variant: 'drawer' })} />
+                  <MediaGrid msgs={filtered} onOpen={(m) => setLightbox(m)} />
                 ) : (
                   <>
                     {(month === 'all' || month === '2026-11') && tab === 'all' && sender === 'all' && !q && (
@@ -497,9 +504,10 @@ export function Chats({ params }: { params: Record<string, string> }) {
                   <Lock size={12} /> Read-only ledger — no sending, pairing, or group changes from here.
                 </span>
                 <span className="mono-label">
-                  {TEXT_COUNT} with text · {TOTAL.media} media attachments (metadata only)
+                  {TEXT_COUNT} with text · {TOTAL.media} media attachments · {live.media?.counts.downloaded ?? 0} files stored
                 </span>
               </div>
+              {lightbox && <MediaLightbox m={lightbox} onClose={() => setLightbox(null)} />}
             </>
           )}
 
@@ -507,19 +515,19 @@ export function Chats({ params }: { params: Record<string, string> }) {
             <div className="dot-grid flex flex-1 items-center justify-center bg-bg/40 p-8">
               <div className="w-full max-w-lg rounded-2xl border border-line bg-card p-6 shadow-card">
                 <div className="flex items-center justify-between">
-                  <CardLabel>Local exclusion rule active</CardLabel>
-                  <Badge tone="soft">
-                    <Lock size={10} /> policy_exclusions
+                  <CardLabel>No stored messages</CardLabel>
+                  <Badge tone="muted">
+                    <Lock size={10} /> empty · not backfilled
                   </Badge>
                 </div>
-                <h3 className="mt-2 text-base font-semibold text-ink">{chat.name} is tracked as metadata only</h3>
+                <h3 className="mt-2 text-base font-semibold text-ink">{chat.name} has no messages on file</h3>
                 <p className="mt-1 text-[13px] leading-relaxed text-ink-3">
-                  Direct 1:1 threads are tracked in <span className="code">chats</span>, but excluded from message ingestion and digest generation under your local privacy policy (inclusion: <span className="code">stored_only</span>).
+                  The chat row exists in <span className="code">chats</span> (discovered by sync) but no message was ever stored for it, so it is excluded from message storage and digests. The row is kept, not deleted — an empty chat is a fact worth recording.
                 </p>
                 <div className="mt-4 grid grid-cols-3 gap-2">
                   {[
                     ['Stored rows', '0 messages'],
-                    ['Inclusion', 'stored_only'],
+                    ['Inclusion', chat.inclusion ?? 'stored_only'],
                     ['Last activity', chat.lastMessageTime ? fmtDayShort(chat.lastMessageTime.slice(0, 10)) : '—'],
                   ].map(([k, v]) => (
                     <div key={k} className="rounded-xl border border-line bg-card-2 px-3 py-2">
@@ -529,8 +537,8 @@ export function Chats({ params }: { params: Record<string, string> }) {
                   ))}
                 </div>
                 <div className="mt-5 flex items-center justify-end gap-2">
-                  <Button size="sm" onClick={() => navigate('data', { table: 'policy_exclusions' })}>
-                    Inspect policy_exclusions
+                  <Button size="sm" onClick={() => navigate('data', { table: 'messages' })}>
+                    Inspect messages
                   </Button>
                   <Button size="sm" variant="primary" onClick={() => setChatId('m2mpd')}>
                     Back to group chat
@@ -572,19 +580,7 @@ function Rows(props: {
 }
 
 export function AttachmentCard({ m }: { m: Message }) {
-  return (
-    <div className="mt-1.5 flex items-start gap-2.5 rounded-xl border border-line bg-card-2/80 px-3 py-2.5">
-      <span className="mt-0.5 text-primary">
-        {m.mediaType === 'image' ? <Image size={16} /> : m.mediaType === 'video' ? <Film size={16} /> : <FileText size={16} />}
-      </span>
-      <span className="min-w-0">
-        <span className="block break-all text-[13px] font-medium leading-snug text-ink">{m.filename}</span>
-        <span className="mt-0.5 block text-[11px] leading-relaxed text-ink-3">
-          {kindLabel(m)} · {fmtBytes(m.fileLength)} · Media file not yet downloaded — metadata only
-        </span>
-      </span>
-    </div>
-  );
+  return <MediaFileCard m={m} />;
 }
 
 function MessageBubble({
@@ -675,6 +671,38 @@ function MessageBubble({
   );
 }
 
+/** Thumbnail for a stored media file. The bytes are behind the session,
+ *  so the image is fetched with credentials and shown from an object URL;
+ *  a not-stored item keeps the type icon. */
+function MediaThumb({ m }: { m: Message }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (m.mediaType !== 'image' || !canOpenMedia(m)) {
+      setUrl(null);
+      return;
+    }
+    let revoke: (() => void) | null = null;
+    let cancelled = false;
+    objectUrlFor(`/api/media/${encodeURIComponent(m.gid)}/file`)
+      .then((r) => {
+        if (cancelled) {
+          r.revoke();
+          return;
+        }
+        revoke = r.revoke;
+        setUrl(r.url);
+      })
+      .catch(() => setUrl(null));
+    return () => {
+      cancelled = true;
+      revoke?.();
+    };
+  }, [m.gid, m.mediaType, m.mediaFetchState]);
+
+  if (url) return <img src={url} alt={m.filename} className="h-full w-full object-cover" loading="lazy" />;
+  return m.mediaType === 'image' ? <Image size={28} strokeWidth={1.5} /> : m.mediaType === 'video' ? <Film size={28} strokeWidth={1.5} /> : <FileText size={28} strokeWidth={1.5} />;
+}
+
 function MediaGrid({ msgs, onOpen }: { msgs: Message[]; onOpen: (m: Message) => void }) {
   const live = useLive();
   const PARTICIPANT_MAP = live.participantMap;
@@ -682,13 +710,17 @@ function MediaGrid({ msgs, onOpen }: { msgs: Message[]; onOpen: (m: Message) => 
   const dec = msgs.length - nov;
   const novMedia = live.messages.filter((m) => m.mediaType !== '' && m.month === '2026-11').length;
   const decMedia = live.messages.filter((m) => m.mediaType !== '' && m.month === '2026-12').length;
+  const stored = msgs.filter(canOpenMedia).length;
+  const expired = msgs.filter((m) => m.mediaFetchState === 'expired').length;
   return (
     <div className="mx-auto max-w-[880px]">
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <span className="text-sm font-medium text-ink">
           {msgs.length} media object{msgs.length === 1 ? '' : 's'} · {nov} Nov · {dec} Dec
         </span>
-        <span className="mono-label">metadata only · files not downloaded</span>
+        <span className="mono-label">
+          {stored} of {msgs.length} files stored{expired > 0 ? ` · ${expired} expired at source` : ''}
+        </span>
       </div>
       {msgs.length === 0 ? (
         <EmptyState icon={<Image />} title="No media for these filters" description={`The archive holds ${live.total.media} media items (${novMedia} Nov · ${decMedia} Dec); adjust the month or sender filter.`} />
@@ -703,8 +735,8 @@ function MediaGrid({ msgs, onOpen }: { msgs: Message[]; onOpen: (m: Message) => 
                 onClick={() => onOpen(m)}
                 className="group overflow-hidden rounded-xl border border-line bg-card text-left shadow-sm transition-all hover:-translate-y-0.5 hover:border-line-strong hover:shadow-pop"
               >
-                <div className="dot-grid relative flex h-[108px] items-center justify-center border-b border-line bg-card-2 text-ink-3 transition-colors group-hover:text-primary">
-                  {m.mediaType === 'image' ? <Image size={28} strokeWidth={1.5} /> : m.mediaType === 'video' ? <Film size={28} strokeWidth={1.5} /> : <FileText size={28} strokeWidth={1.5} />}
+                <div className="dot-grid relative flex h-[108px] items-center justify-center overflow-hidden border-b border-line bg-card-2 text-ink-3 transition-colors group-hover:text-primary">
+                  <MediaThumb m={m} />
                   <span className="code absolute bottom-2 left-2.5 max-w-[85%] truncate rounded bg-card/90 px-1.5 py-0.5 text-[10px] text-ink-3">{m.filename}</span>
                   {cited[0] && (
                     <span className="code absolute right-2 top-2 rounded bg-primary-soft px-1.5 py-0.5 text-[10px] font-medium text-primary-ink">
@@ -721,7 +753,9 @@ function MediaGrid({ msgs, onOpen }: { msgs: Message[]; onOpen: (m: Message) => 
                   <div className="mt-0.5 text-[11px] text-ink-2">
                     {fmtDayShort(m.day)} · {m.time} · {PARTICIPANT_MAP.get(m.senderId)?.name ?? ''}
                   </div>
-                  <div className="mt-0.5 text-[10px] text-ink-3">Media file not yet downloaded — metadata only</div>
+                  <div className={cn('mt-0.5 text-[10px]', m.mediaFetchState === 'expired' ? 'text-bad' : 'text-ink-3')}>
+                    {mediaStateLabel(m)}
+                  </div>
                 </div>
               </button>
             );

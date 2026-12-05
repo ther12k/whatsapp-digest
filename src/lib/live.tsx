@@ -16,7 +16,7 @@
 // - media: the DB `media` table is EMPTY (0 rows). Media metadata (filename,
 //   type, size) lives on the message rows themselves; no file is stored.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api, ApiError, type ApiChat, type ApiDigests, type ApiJobs, type ApiMessage, type ApiSchema, type Health } from './api';
+import { api, ApiError, type ApiChat, type ApiDigests, type ApiJobs, type ApiMediaList, type ApiMessage, type ApiSchema, type Health } from './api';
 import type { Chat } from '@/data/chats';
 import type { Message } from '@/data/messages';
 import type { Participant } from '@/data/participants';
@@ -77,6 +77,7 @@ function mapMessage(row: ApiMessage, chatId: string): Message {
     mediaType,
     filename: row.filename ?? '',
     fileLength: row.file_length ?? 0,
+    mediaFetchState: row.media_fetch_state ?? null,
     hash: shortHash(`${chatId}:${row.id}`),
     chunk: Math.min(6, Math.floor((dnum - 1) / 5) + 1),
     month: day.startsWith('2026-11') ? '2026-11' : '2026-12',
@@ -121,6 +122,8 @@ type LiveValue = {
   jobsApi: ApiJobs | null;
   schemaApi: ApiSchema | null;
   starred: Set<string>;
+  /** Stored media files: per-message state and totals from /api/media. */
+  media: ApiMediaList | null;
   toggleStar: (gid: string) => Promise<void>;
   searchApi: (q: string, opts?: { chat?: string; type?: string }) => Promise<{ messages: Message[]; sections: Record<string, unknown>[]; total: number }>;
   syncing: boolean;
@@ -198,23 +201,26 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   const [jobsApi, setJobsApi] = useState<ApiJobs | null>(null);
   const [schemaApi, setSchemaApi] = useState<ApiSchema | null>(null);
   const [starred, setStarred] = useState<Set<string>>(new Set());
+  const [media, setMedia] = useState<ApiMediaList | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [lastSync, setLastSync] = useState('No live sync connected');
   const loadedRef = useRef(false);
 
   const loadAll = useCallback(async () => {
     try {
-      const [healthRes, chatsRes, digestsRes, jobsRes, schemaRes] = await Promise.all([
+      const [healthRes, chatsRes, digestsRes, jobsRes, schemaRes, mediaRes] = await Promise.all([
         api.health(),
         api.chats(),
         api.digests(),
         api.jobs(),
         api.schema(),
+        api.media(),
       ]);
       setHealth(healthRes);
       setDigestsApi(digestsRes);
       setJobsApi(jobsRes);
       setSchemaApi(schemaRes);
+      setMedia(mediaRes);
       const jidById = new Map<string, string>();
       const liveChats: Chat[] = chatsRes.chats.map((c) => {
         const id = chatIdFor(c);
@@ -229,6 +235,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
           stored: c.message_count > 0,
           messageCount: c.message_count,
           lastMessageTime: c.last_message_time,
+          inclusion: c.inclusion,
         };
       });
       setChats(liveChats);
@@ -471,6 +478,7 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     participants, participantMap, total, perDay, cited: CITED, log,
     health, digestsApi, jobsApi, schemaApi,
     starred, toggleStar, searchApi,
+    media,
     syncing, lastSync, runSync, runBackup,
   };
 

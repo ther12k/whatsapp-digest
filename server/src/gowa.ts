@@ -1,15 +1,20 @@
 // GOWA client — the ONLY WhatsApp access in this app.
 //
-// Design doc §3.3 source contract: exactly five reads are allowed.
+// Design doc §3.3 source contract: reads are limited, and this module
+// exposes exactly these:
 //   1. Connection status  GET /app/status
 //   2. List chats         GET /chats
 //   3. Get chat messages  GET /chat/:chat_jid/messages
 //   4. Group info         GET /group/info?group_jid=...
 //   5. Group participants GET /group/participants?group_jid=...
-// No send, no pairing, no media download trigger, no group mutation
-// routes exist in this module at all — not hidden, not admin-only.
-// If a future feature needs a new read, it is added to this list in
-// a design change first.
+//   6. Media download     GET /message/:id/download?phone=<chat_jid>
+//                         then GET <base>/<statics path> for the bytes
+//
+// Read 6 is a deliberate, recorded design change: GOWA auto-downloads
+// media into its OWN container storage, but only the gateway can ask
+// WhatsApp for a file the digest sync does not hold. The call pulls
+// bytes, never sends, never pairs, never mutates a group. It is the
+// only route in this file that touches message media.
 //
 // GOWA v9.12.0 (aldinokemal/go-whatsapp-web-multidevice) wraps most
 // responses as { code, message, results } — sometimes with data nested
@@ -138,17 +143,7 @@ export class GowaClient {
 
   private async get(path: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<unknown> {
     const url = `${this.baseUrl}${path}`;
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        headers: this.authHeader ? { Authorization: this.authHeader } : {},
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-    } catch (err) {
-      throw new GowaUnavailable(
-        `GOWA unreachable at ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    const res = await this.fetchRaw(url, timeoutMs);
     if (!res.ok) {
       throw new GowaUnavailable(`GOWA ${path} answered HTTP ${res.status}`);
     }
@@ -159,6 +154,21 @@ export class GowaClient {
       throw new GowaUnavailable(`GOWA ${path} did not return JSON`);
     }
     return unwrap(body);
+  }
+
+  /** Fetch with the configured Basic Auth; network errors become
+   *  GowaUnavailable so callers can answer source_unavailable. */
+  private async fetchRaw(url: string, timeoutMs: number): Promise<Response> {
+    try {
+      return await fetch(url, {
+        headers: this.authHeader ? { Authorization: this.authHeader } : {},
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new GowaUnavailable(
+        `GOWA unreachable at ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   /** 1. Connection status. */
@@ -243,6 +253,81 @@ export class GowaClient {
         };
       })
       .filter((p): p is GowaParticipant => p !== null);
+  }
+
+  /**
+   * 6. Media download (recorded design change — see the header).
+   *
+   * GOWA answers 200 with `{ results: { file_path, file_url, filename,
+   * file_size } }` after it has pulled the media from WhatsApp. The
+   * bytes themselves are served from GOWA's static route, which is
+   * behind the same Basic Auth. Two calls, one file.
+   *
+   * A 410/403 from WhatsApp means the source no longer lets the gateway
+   * re-upload the original: the file is unrecoverable through GOWA.
+   * That is surfaced as GowaMediaExpired, not a generic failure, so the
+   * app can record it once instead of retrying.
+   */
+  async downloadMedia(
+    messageId: string,
+    chatJid: string,
+    timeoutMs = 60_000,
+  ): Promise<{ bytes: Uint8Array; filename: string | null; mime: string | null; size: number }> {
+    const path = `/message/${encodeURIComponent(messageId)}/download?phone=${encodeURIComponent(chatJid)}`;
+    const url = `${this.baseUrl}${path}`;
+    const res = await this.fetchRaw(url, timeoutMs);
+    let body: unknown = null;
+    try {
+      body = await res.json();
+    } catch {
+      throw new GowaUnavailable("GOWA media download did not return JSON");
+    }
+    const o = (body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {}) as Record<
+      string,
+      unknown
+    >;
+    const code = asString(pick(o, "code"));
+    const results = unwrap(body);
+    const r = (results !== null && typeof results === "object" ? (results as Record<string, unknown>) : {}) as Record<
+      string,
+      unknown
+    >;
+    if (!res.ok || (code && code !== "SUCCESS")) {
+      const message = asString(pick(o, "message")) ?? `HTTP ${res.status}`;
+      if (/status code (410|403)|timed out waiting for the phone/i.test(message)) {
+        throw new GowaMediaExpired(message);
+      }
+      throw new GowaUnavailable(`GOWA media download failed: ${message}`);
+    }
+    const fileUrl = asString(pick(r, "file_url", "fileUrl", "url"));
+    const filePath = asString(pick(r, "file_path", "filePath", "path"));
+    const filename = asString(pick(r, "filename", "file_name", "fileName"));
+    const mime = asString(pick(r, "mime", "content_type", "contentType"));
+    const absolute = fileUrl ?? (filePath ? `${this.baseUrl}/${filePath.replace(/^\/+/, "")}` : null);
+    if (!absolute) {
+      throw new GowaUnavailable("GOWA media download returned no file_url or file_path");
+    }
+    const fileRes = await this.fetchRaw(absolute, timeoutMs);
+    if (!fileRes.ok) {
+      throw new GowaUnavailable(`GOWA media file answered HTTP ${fileRes.status}`);
+    }
+    // A JSON/plain body here means the static route answered with an
+    // error page, not the file. Never store that as media.
+    const ctype = (fileRes.headers.get("content-type") ?? "").toLowerCase();
+    if (ctype.startsWith("application/json") || ctype.startsWith("text/")) {
+      throw new GowaUnavailable("GOWA media file answered with a non-file content type");
+    }
+    const bytes = new Uint8Array(await fileRes.arrayBuffer());
+    return { bytes, filename, mime, size: bytes.byteLength };
+  }
+}
+
+/** The media is gone at the source (WhatsApp answered 410/403 and the
+ *  gateway could not re-upload it). Not retryable. */
+export class GowaMediaExpired extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GowaMediaExpired";
   }
 }
 

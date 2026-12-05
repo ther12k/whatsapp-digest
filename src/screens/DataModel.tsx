@@ -126,7 +126,7 @@ export function DataModel({ params }: { params: Record<string, string> }) {
       <div className="grid grid-cols-2 gap-5">
         {[
           { icon: <Table2 size={18} />, label: 'Registered tables', value: String(TABLE_COUNT), sub: `Across 3 layers · ${live.schemaApi?.tables.length ?? '—'} tables in the live DB` },
-          { icon: <Boxes size={18} />, label: 'Schema version', value: `v${schemaVersion}`, sub: 'Migrations 0001–0006 applied' },
+          { icon: <Boxes size={18} />, label: 'Schema version', value: `v${schemaVersion}`, sub: `Migrations 0001–000${schemaVersion} applied` },
           { icon: <Database size={18} />, label: 'Storage engine', value: 'WAL', sub: 'SQLite · libSQL' },
           { icon: <Braces size={18} />, label: 'Search index', value: 'FTS5', sub: 'Local full-text' },
         ].map((s) => (

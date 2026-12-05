@@ -5,13 +5,14 @@ ther12k. Companion to the design doc
 (`whatsapp-digest-design.md`, §9 Operations) and `README.md`.
 
 > **Status note (2026-12-05, updated):** the backend is **live** on ther12k
-> (`wac.service`, user unit, port 3002, schema v7) — the entry point,
-> routes, real server-side login, sync/backup CLIs, and the health
-> endpoint all exist and are verified. What is still **PENDING** is the
-> scheduler (sync every 3h, daily backup cron — both need operator
-> approval; the CLI hooks exist, no cron is created) and the digest
-> model/provider decision. Anything depending on those is marked
-> **PENDING** below. See §11 for the remaining list.
+> (`wac.service`, user unit, port 3002, schema v8), verified by `curl`
+> and a real login — the entry point, routes, real server-side login,
+> sync/backup CLIs, authenticated media delivery, and the health endpoint
+> all exist and are verified. What is still **PENDING** is the scheduler
+> (sync every 3h, daily backup cron — both need operator approval; the CLI
+> hooks exist, no cron is created) and the digest model/provider decision.
+> Anything depending on those is marked **PENDING** below. See §11 for the
+> remaining list.
 >
 > **Single store (Dec 2026):** `/home/opc/wac/server/data/history.db`
 > is the only store for messages, media metadata, digests, jobs, and
@@ -19,11 +20,13 @@ ther12k. Companion to the design doc
 > (migration 0007) and are read/written only via `GET`/`PUT
 > /api/settings`; the frontend's old browser-localStorage settings copy
 > is retired, as are the bundled sample-message rows, the static
-> chat/participant registers, demo jobs, and the frozen log. Media files
-> stay on disk (`server/data/media/`); only metadata is in the DB. The
-> one live DB file is that path — no second live copy exists on ther12k.
-> Dev copies (`server/data/history.db` on the Muse VM, `server/backups/`
-> there) are dev-only and never opened in place on the live host.
+> chat/participant registers, demo jobs, and the frozen log. Media file
+> state lives in the `media` table (migration 0008: `fetch_state`,
+> `bytes`, `mime`, `local_path`, `error`); the files themselves stay on
+> disk under `server/data/media/`. The one live DB file is that path — no
+> second live copy exists on ther12k. Dev copies (`server/data/history.db`
+> on the Muse VM, `server/backups/` there) are dev-only and never opened
+> in place on the live host.
 
 ## ⚠️ Read this first — access control
 
@@ -56,7 +59,7 @@ ther12k. Companion to the design doc
 | Public URL | `https://wac.rizeva.my.id` → NPM target `http://127.0.0.1:3002` (no NPM auth; app session login only) |
 | WhatsApp source | GOWA (go-whatsapp-web-multidevice), Podman container `gowa`, port **3001**, `127.0.0.1` only, logged in as **Kira** |
 | App database | SQLite, one file, WAL mode: `/home/opc/wac/server/data/history.db` (`DB_PATH` env) — **the single store** for messages, media metadata, digests, jobs, and settings. Owner-only permissions; `data/` is never committed to Git. On ther12k there is exactly one live DB file; the Muse VM's `server/data/history.db` is a dev-only copy |
-| Media files | On disk alongside the database (`server/data/media/<chat_jid>/<message_id>-<filename>`) — **not** inside the `.db`. Metadata (filename, type, size) is in the DB |
+| Media files | On disk alongside the database (`server/data/media/<chat SHA-256>/<message_id>-<filename>`) — **not** inside the `.db`, never committed. Row state (`fetch_state`, `bytes`, `mime`, `local_path`, `error`) is in the `media` table. Served only behind the session: `GET /api/media/:id/file` (`?download=1` for attachment); unauthenticated → `401` |
 | Backups | Dated copies under `server/backups/` (`BACKUP_DIR` env), outside the live data path, never committed. Taken on server start if none today, before migrations, and on demand (see §4) |
 | Ports in use on ther12k | 3000 = another node app · 3001 = GOWA · 3002 = this app |
 | Timezone | All windows, filing times, and scheduler times are **Asia/Jakarta (WIB)** |

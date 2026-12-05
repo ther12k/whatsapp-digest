@@ -28,6 +28,10 @@ export type Message = {
   mediaType: string;
   filename: string;
   fileLength: number;
+  /** Server-side file state: 'downloaded' when /api/media/:id/file serves
+   *  the real bytes; null (no row yet), 'failed', or 'expired' (WhatsApp
+   *  no longer lets GOWA re-upload the original). */
+  mediaFetchState: string | null;
   hash: string;
   chunk: number;
   month: MonthKey;

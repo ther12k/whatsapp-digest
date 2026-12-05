@@ -58,7 +58,8 @@ Lime / Ocean / Violet themes.
 - Backend: Bun 1.4 + Elysia 1.4 + SQLite (`bun:sqlite`, Turso-ready)
   — see "Backend" below. (The design doc says "Elysia 2"; no Elysia 2.x
   exists on npm yet — latest is 1.4.x, which is what is pinned.)
-- WhatsApp source: GOWA (go-whatsapp-web-multidevice), read-only, 5 calls
+- WhatsApp source: GOWA (go-whatsapp-web-multidevice), read-only — status,
+  chat list, chat messages, group info, group participants, media download
 - Deployment target: ther12k, subdomain `wac.rizeva.my.id`
 
 ## Run locally
@@ -249,29 +250,42 @@ to be committed.
 ## Status
 
 **Deployment status recorded on 2026-12-05:** backend v0.1.0 on ther12k
-(`wac.service`, port 3002, schema v7). This checkout has not verified
-that deployment. Single store: `history.db` holds messages, media metadata,
-digests, jobs, and settings (migration 0007); server-side exports
-(chat/month JSON+Markdown, backup download) live in Settings and
-Digests. Daily backup currently = backup-on-server-start if none today
-+ manual backup/download; a daily cron still needs operator approval.**
+(`wac.service`, port 3002, schema v8), verified live by `curl` and a real
+login. Single store: `history.db` holds messages, media metadata, digests,
+jobs, and settings, with media files on disk next to it under
+`server/data/media/` (never inside the `.db`). Server-side masked exports
+(chat/month JSON+Markdown, backup download) live in Settings and Digests.
+Daily backup currently = backup-on-server-start if none today + manual
+backup/download; a daily cron still needs operator approval.**
 
 - Frontend UI, production runbook ([`docs/RUNBOOK.md`](docs/RUNBOOK.md)),
   and [CI](.github/workflows/ci.yml): typecheck, frontend build, and backend
   tests; lint and extra smoke tests run when configured.
 - The Bun + Elysia backend (`server/`) provides server-side login,
   read-only GOWA sync with checkpoints, FTS5 search, stored-digest reads,
-  jobs, VACUUM INTO backups, settings, and masked exports. Still to come: the approved every-3h
-  scheduler (CLI hook exists, no cron created) and the approved daily
-  backup cron (startup backup + manual download exist; no cron created).
+  jobs, VACUUM INTO backups, settings, masked exports, and authenticated
+  media delivery (`/api/media`, `/api/media/:id/file`). Still to come: the
+  approved every-3h scheduler (CLI hook exists, no cron created) and the
+  approved daily backup cron (startup backup + manual download exist; no
+  cron created).
+- **Media files** are pulled from GOWA by sync (and by
+  `POST /api/media/fetch`) into `<DB dir>/media/<chat sha256>/`, recorded
+  in the `media` table with `fetch_state`, and served only behind the
+  session. A file WhatsApp no longer lets GOWA re-upload (410/403) is
+  recorded as `expired` and not retried forever. Voice notes are listed
+  only — no transcription in v1.
 - Storage: **SQLite first, one file, WAL mode** (`server/data/history.db`,
   via `DB_PATH` — a copy of the live gowa-history store, never opened in
   place) — **Turso / libSQL-ready later, NOT PGlite.** Same schema,
   driver change only, when that move happens.
-- **Digest AI generation is OUT of scope for this pass.** Model/provider,
-  cost, token budget, and chunk size are TBD from a measured November
-  smoke test — no AI calls exist yet, and Settings shows model/provider
-  as "Not decided yet".
+- **Digest AI generation is not implemented, by decision.** Model/provider,
+  cost, token budget, and chunk size are still TBD — no AI call exists,
+  no money is spent, and `/api/digests` reports
+  `generation: "not_configured"` with every month "Not yet generated".
+- **Export masking:** JIDs are SHA-256 hashes; a `sender_name` that is a
+  bare phone number is hashed too and flagged `sender_name_masked: true`.
+  Passcodes and tokens are `[REDACTED]`. Masking is not exhaustive —
+  review an export before sharing it.
 - Deployment target: ther12k, `wac.service` on port 3002 (127.0.0.1
   only), subdomain `wac.rizeva.my.id` via NPM. Real server-side login is
   the only gate: NPM Basic Auth was detached from the proxy host on

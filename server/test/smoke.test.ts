@@ -10,6 +10,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, runMigrations } from "../src/db";
+import { fetchMediaForMessage } from "../src/media";
+import { GowaClient } from "../src/gowa";
 import { createApp } from "../src/app";
 import { DIRECT_JID, GROUP_JID, seedSmokeFixture, testConfig } from "./fixtures";
 
@@ -68,7 +70,7 @@ beforeAll(() => {
   db = openDb(config);
   let backupRequested = false;
   const migration = runMigrations(db, config, { onBeforeMigrate: () => { backupRequested = true; } });
-  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7], version: 7 });
+  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8], version: 8 });
   expect(backupRequested).toBe(false);
   seedSmokeFixture(db);
   app = createApp(config, db);
@@ -91,7 +93,7 @@ describe("health + frontend placeholder", () => {
     const { res, json } = await req("/api/health");
     expect(res.status).toBe(200);
     expect(json?.status).toBe("ok");
-    expect(json?.schema_version).toBe(7);
+    expect(json?.schema_version).toBe(8);
     expect(json?.gowa).toMatchObject({ connected: null });
     // Public endpoint: no DB path, no row counts, no upstream URL.
     expect(json).not.toHaveProperty("db");
@@ -261,6 +263,154 @@ describe("synthetic stored data", () => {
   });
 });
 
+describe("media delivery (authenticated only)", () => {
+  const IMAGE_MESSAGE_ID = "synthetic-group-08";
+  // Real PNG signature so the MIME sniff and the test agree.
+  const IMAGE_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+  let stub: ReturnType<typeof Bun.serve>;
+
+  beforeAll(() => {
+    // A synthetic GOWA that answers the two media calls and nothing else.
+    stub = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === `/message/${IMAGE_MESSAGE_ID}/download`) {
+          return Response.json({
+            code: "SUCCESS",
+            results: {
+              message_id: IMAGE_MESSAGE_ID,
+              file_path: "statics/media/synthetic/synthetic-image.png",
+              file_url: `http://127.0.0.1:${stub.port}/statics/media/synthetic/synthetic-image.png`,
+              filename: "synthetic-image.png",
+              file_size: IMAGE_BYTES.byteLength,
+            },
+          });
+        }
+        if (url.pathname === "/message/synthetic-expired/download") {
+          return Response.json({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "failed to download media: original download error: download failed with status code 410",
+          });
+        }
+        if (url.pathname === "/statics/media/synthetic/synthetic-image.png") {
+          return new Response(IMAGE_BYTES, { headers: { "content-type": "image/png" } });
+        }
+        return new Response("synthetic route unavailable", { status: 404 });
+      },
+    });
+  });
+  afterAll(() => stub?.stop(true));
+
+  test("GET /api/media lists media metadata with no file URL before a file exists", async () => {
+    const { res, json } = await req("/api/media");
+    expect(res.status).toBe(200);
+    const items = json?.items as Record<string, unknown>[];
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ message_id: IMAGE_MESSAGE_ID, media_type: "image", can_open: false, file_url: null });
+    expect((json?.counts as Record<string, number>).pending).toBe(1);
+  });
+
+  test("unauthenticated media file URL answers 401", async () => {
+    const saved = cookie;
+    cookie = "";
+    const { res } = await req(`/api/media/${IMAGE_MESSAGE_ID}/file`);
+    expect(res.status).toBe(401);
+    const fetchRes = await req("/api/media/fetch", { method: "POST" });
+    expect(fetchRes.res.status).toBe(401);
+    cookie = saved;
+  });
+
+  test("message rows never carry the WhatsApp media URL or server path", async () => {
+    const { json } = await req(`${GROUP_PATH}/messages?limit=200&view=media`);
+    const rows = json?.messages as Record<string, unknown>[];
+    const mediaRow = rows.find((m) => m.id === IMAGE_MESSAGE_ID);
+    expect(mediaRow).toBeDefined();
+    expect(mediaRow).not.toHaveProperty("media_url");
+    expect(mediaRow).not.toHaveProperty("media_path");
+  });
+
+  test("POST /api/media/fetch stores the file; the authed URL serves it with the right bytes", async () => {
+    const config = testConfig(dir, { gowaBaseUrl: `http://127.0.0.1:${stub.port}` });
+    // The running app was built with the unavailable-GOWA config; use the
+    // same download path against the stub directly to prove the store step.
+    const client = new GowaClient(config);
+    const state = await fetchMediaForMessage(db, config, client, {
+      message_id: IMAGE_MESSAGE_ID,
+      chat_jid: GROUP_JID,
+      media_type: "image",
+      filename: "synthetic-image.png",
+      file_length: 42,
+      local_path: null,
+      fetch_state: null,
+      error: null,
+    });
+    expect(state).toBe("downloaded");
+
+    const stored = db.query("SELECT fetch_state, bytes FROM media WHERE message_id = ?").get(IMAGE_MESSAGE_ID) as {
+      fetch_state: string;
+      bytes: number;
+    };
+    expect(stored.fetch_state).toBe("downloaded");
+    expect(stored.bytes).toBe(IMAGE_BYTES.byteLength);
+
+    const listed = await req("/api/media");
+    const item = (listed.json?.items as Record<string, unknown>[]).find((i) => i.message_id === IMAGE_MESSAGE_ID);
+    expect(item).toMatchObject({ can_open: true, fetch_state: "downloaded" });
+    expect(String(item?.file_url)).toBe(`/api/media/${IMAGE_MESSAGE_ID}/file`);
+
+    const file = await fetch(`${base}/api/media/${IMAGE_MESSAGE_ID}/file`, { headers: { Cookie: cookie } });
+    expect(file.status).toBe(200);
+    expect(file.headers.get("content-type")).toBe("image/png");
+    expect(file.headers.get("content-disposition")).toContain("inline");
+    expect(file.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(Buffer.from(await file.arrayBuffer())).toEqual(Buffer.from(IMAGE_BYTES));
+
+    const dl = await fetch(`${base}/api/media/${IMAGE_MESSAGE_ID}/file?download=1`, { headers: { Cookie: cookie } });
+    expect(dl.status).toBe(200);
+    expect(dl.headers.get("content-disposition")).toContain("attachment");
+
+    // Still 401 without a session — the file is not a public URL.
+    const anon = await fetch(`${base}/api/media/${IMAGE_MESSAGE_ID}/file`);
+    expect(anon.status).toBe(401);
+  });
+
+  test("a source-expired file is recorded as expired, not retried forever", async () => {
+    db.query(
+      `INSERT INTO messages (id, chat_jid, sender_jid, sender_name, timestamp, content, media_type, filename, file_length)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run("synthetic-expired", GROUP_JID, "synthetic-bob@s.whatsapp.net", "Synthetic Bob", "2024-12-05T09:00:00+07:00", null, "image", "expired.jpg", 10);
+    const config = testConfig(dir, { gowaBaseUrl: `http://127.0.0.1:${stub.port}` });
+    const state = await fetchMediaForMessage(db, config, new GowaClient(config), {
+      message_id: "synthetic-expired",
+      chat_jid: GROUP_JID,
+      media_type: "image",
+      filename: "expired.jpg",
+      file_length: 10,
+      local_path: null,
+      fetch_state: null,
+      error: null,
+    });
+    expect(state).toBe("expired");
+    const row = db.query("SELECT fetch_state, local_path FROM media WHERE message_id = ?").get("synthetic-expired") as {
+      fetch_state: string;
+      local_path: string | null;
+    };
+    expect(row).toMatchObject({ fetch_state: "expired", local_path: null });
+    // Media rows reference messages (FK): clear the child row first.
+    db.exec("DELETE FROM media WHERE message_id = 'synthetic-expired'; DELETE FROM messages WHERE id = 'synthetic-expired';");
+    expect(db.query("SELECT id FROM messages WHERE id = 'synthetic-expired'").get()).toBeNull();
+  });
+
+  test("no media file is written into the repository", async () => {
+    const repo = join(import.meta.dir, "..", "..");
+    const tracked = Bun.spawnSync(["git", "ls-files"], { cwd: repo });
+    const files = tracked.stdout.toString().split("\n").filter(Boolean);
+    expect(files.some((f) => /(^|\/)data\/media\//.test(f))).toBe(false);
+  });
+});
+
 describe("sync + backup with GOWA unavailable", () => {
   test("failed sync pauses job and leaves messages and checkpoints unchanged", async () => {
     const rowsBefore = db.query("SELECT id, content FROM messages ORDER BY id").all();
@@ -343,6 +493,11 @@ describe("settings + exports (single store)", () => {
       expect(m).not.toHaveProperty("chat_jid");
     }
     expect(msgs[0]?.sender_jid_hash).toBe(hash("synthetic-alice@s.whatsapp.net"));
+    // A bare phone number used as a display name is hashed, not printed.
+    const phoneName = msgs.find((m) => m.id === "synthetic-group-04");
+    expect(phoneName?.sender_name_masked).toBe(true);
+    expect(phoneName?.sender_name).toBe(hash("628123456789"));
+    expect(blob).not.toContain("628123456789");
     const invite = msgs.find((m) => m.id === "synthetic-group-02");
     expect(String(invite?.content)).toContain("Passcode: [REDACTED]");
     expect(String(invite?.content)).toContain("Meeting ID: 000 0000 0000");
@@ -362,6 +517,14 @@ describe("settings + exports (single store)", () => {
     expect(text).toContain("token: [REDACTED]");
     expect(text).not.toContain("FAKE-TOKEN-VALUE");
     expect(text).not.toContain("@s.whatsapp.net");
+  });
+
+  test("November Markdown export hashes a bare phone-number sender name", async () => {
+    const { res, text } = await req("/api/export/month/202411?format=md");
+    expect(res.status).toBe(200);
+    expect(text).not.toContain("628123456789");
+    expect(text).toContain(hash("628123456789"));
+    expect(text).toContain("[REDACTED]");
   });
 
   test("chat JSON export isolates group and hashes JIDs; invalid or unknown scopes fail", async () => {

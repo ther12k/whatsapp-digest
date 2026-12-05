@@ -48,10 +48,8 @@ export type AuthStatus = { setup_required: boolean; authenticated: boolean };
 export type Health = {
   status: string;
   version: string;
-  env: string;
   schema_version: number;
-  db: { messages: number; chats: number; path: string };
-  gowa: { base_url: string; reachable: boolean; connected: boolean | null; detail?: string };
+  gowa: { connected: boolean | null };
 };
 
 export type ApiChat = {
@@ -77,7 +75,32 @@ export type ApiMessage = {
   media_type: string;
   filename: string | null;
   file_length: number | null;
+  /** 'downloaded' once the file itself is stored; null / 'expired' / 'failed' otherwise. */
+  media_fetch_state?: string | null;
+  /** Stored byte count when a file exists. */
+  media_bytes?: number | null;
   [key: string]: unknown;
+};
+
+export type ApiMediaItem = {
+  message_id: string;
+  chat_jid: string;
+  chat_name: string | null;
+  media_type: string;
+  filename: string | null;
+  timestamp: string;
+  sender_name: string | null;
+  fetch_state: string;
+  bytes: number;
+  mime: string | null;
+  error: string | null;
+  can_open: boolean;
+  file_url: string | null;
+};
+
+export type ApiMediaList = {
+  items: ApiMediaItem[];
+  counts: { downloaded: number; expired: number; failed: number; pending: number };
 };
 
 export type ApiChatDetail = {
@@ -243,4 +266,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ starred }),
     }),
+  media: () => apiFetch<ApiMediaList>('/api/media'),
+  mediaFetch: () => apiFetch<{ ok: boolean; attempted: number; downloaded: number; expired: number; failed: number }>(
+    '/api/media/fetch',
+    { method: 'POST', body: '{}' },
+  ),
+  /** Save one stored media file. Authenticated fetch + blob, same as exports. */
+  downloadMedia: (id: string, fallbackName: string) =>
+    downloadFile(`/api/media/${encodeURIComponent(id)}/file?download=1`, fallbackName),
+  /** Open one stored media file inline in a new tab (image / video / pdf). */
+  mediaObjectUrl: (id: string) => objectUrlFor(`/api/media/${encodeURIComponent(id)}/file`),
 };
+
+/** Fetch an authenticated file and hand back an object URL the browser
+ *  can render. The URL carries the session, so a plain <img src> cannot. */
+export async function objectUrlFor(path: string): Promise<{ url: string; revoke: () => void }> {
+  const res = await fetch(path, { credentials: 'include' });
+  if (!res.ok) {
+    throw new ApiError(res.status, res.status === 401 ? 'Login required.' : `File unavailable (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  return { url, revoke: () => URL.revokeObjectURL(url) };
+}

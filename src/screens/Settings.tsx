@@ -117,8 +117,10 @@ export function Settings({ params }: { params: Record<string, string> }) {
       await live.refresh();
       const g = live.health?.gowa;
       toast(
-        g?.reachable ? (g.connected ? 'GOWA connected' : 'GOWA reachable, session logged out') : 'GOWA unreachable',
-        g?.reachable ? `Gateway ${g.base_url} · sync is paused until the session is reconnected by QR re-scan` : 'Gateway is unreachable — sync is paused, stored history is untouched',
+        g?.connected === true ? 'GOWA connected' : g?.connected === false ? 'GOWA reachable, session logged out' : 'GOWA unreachable',
+        g?.connected === true
+          ? 'The gateway is read-only; sync runs on demand'
+          : 'Sync is paused until the session is reconnected by QR re-scan — stored history is untouched',
       );
     } catch {
       toast('Health check failed', 'Could not reach /api/health');
@@ -312,10 +314,10 @@ export function Settings({ params }: { params: Record<string, string> }) {
                   <Lock size={10} /> enforced
                 </Badge>
               </SettingRow>
-              <SettingRow label="Store media bodies" description="Fetch media into the local ledger by hash. When off, only metadata is kept.">
+              <SettingRow label="Store media bodies" description="Fetch media files into the local ledger and serve them behind login. When off, only metadata is kept.">
                 <Switch checked={s.storeMediaBodies} onChange={(v) => set({ storeMediaBodies: v })} />
               </SettingRow>
-              <SettingRow label="Media fetch window" description="Not yet connected — media files are not fetched; stored media is metadata only.">
+              <SettingRow label="Media fetch window" description={`Files are fetched by sync, then on demand. ${live.media ? `${live.media.counts.downloaded} stored · ${live.media.counts.pending + live.media.counts.failed} pending · ${live.media.counts.expired} expired at source` : 'No files stored yet.'}`}>
                 <Select value={s.mediaFetchWindow} onChange={(v) => set({ mediaFetchWindow: v })} options={MEDIA_WINDOWS} className="w-[180px]" />
               </SettingRow>
               <SettingRow label="Exports include message bodies" description="Markdown exports cite exhibits by id and hash. Off keeps bodies out of exported files.">
@@ -353,7 +355,11 @@ export function Settings({ params }: { params: Record<string, string> }) {
                       <div className="text-sm font-medium text-ink">GOWA gateway</div>
                       <div className="text-xs text-ink-3">
                         {live.health?.gowa
-                          ? `${live.health.gowa.base_url} · ${live.health.gowa.reachable ? (live.health.gowa.connected ? 'connected' : 'reachable, session logged out') : 'unreachable'}${live.health.gowa.detail ? ` — ${live.health.gowa.detail}` : ''}`
+                          ? live.health.gowa.connected === true
+                            ? 'connected'
+                            : live.health.gowa.connected === false
+                              ? 'reachable, session logged out'
+                              : 'unreachable'
                           : 'Status unknown'}
                       </div>
                     </div>
@@ -362,8 +368,8 @@ export function Settings({ params }: { params: Record<string, string> }) {
                     <Button size="sm" icon={<RefreshCw size={12} className={testing ? 'spin' : undefined} />} disabled={testing} onClick={testHandshake}>
                       Verify read-only
                     </Button>
-                    <Badge tone={live.health?.gowa.reachable ? (live.health.gowa.connected ? 'ok' : 'warn') : 'muted'}>
-                      {live.health?.gowa.reachable ? (live.health.gowa.connected ? 'connected' : 'logged out') : 'not connected'}
+                    <Badge tone={live.health?.gowa.connected === true ? 'ok' : live.health?.gowa.connected === false ? 'warn' : 'muted'}>
+                      {live.health?.gowa.connected === true ? 'connected' : live.health?.gowa.connected === false ? 'logged out' : 'not connected'}
                     </Badge>
                   </div>
                 </div>

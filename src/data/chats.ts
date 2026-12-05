@@ -10,6 +10,8 @@ export type Chat = {
   /** Real fields from GET /api/chats (live layer sets these). */
   messageCount?: number;
   lastMessageTime?: string | null;
+  /** 'included' or 'stored_only' from the server (policy_exclusions). */
+  inclusion?: string;
 };
 
 // No static chat list is bundled anymore: the chat list comes from

@@ -2,7 +2,8 @@
 // sync_state checkpoints (design doc §3.1, §9.1, §9.3).
 //
 // Rules enforced here:
-// - Read-only GOWA calls only (the 5 in gowa.ts). No send/pairing.
+// - Read-only GOWA calls only (the 6 in gowa.ts; #6 is the recorded
+//   media-download addition — no send/pairing/group mutation).
 // - If GOWA is unreachable or logged out, NOTHING is marked synced:
 //   the job moves to `paused` with reason `source_disconnected`,
 //   batches already written stay written, the partial batch in
@@ -15,10 +16,16 @@
 //   it is outside the §3.3 allowlist, so sync pulls only what
 //   GET /chat/:jid/messages returns (recent messages). Older history
 //   already in the store stays untouched.
+// - Media: after a batch is stored, each media message without a
+//   stored file is downloaded through GOWA into <DB dir>/media and
+//   recorded in the `media` table. A source-expired file (WhatsApp
+//   answers 410/403) is recorded once as `expired` and not retried on
+//   every run. Media failures never fail the message sync.
 import type { Database } from "bun:sqlite";
 import type { AppConfig } from "./config";
 import { newId, nowIso, opsLog } from "./db";
 import { GowaClient, GowaUnavailable } from "./gowa";
+import { fetchMediaForMessage, type MediaState } from "./media";
 
 export interface SyncChatResult {
   chatJid: string;
@@ -37,6 +44,7 @@ export interface SyncResult {
   chats: SyncChatResult[];
   totalFetched: number;
   totalInserted: number;
+  media: { downloaded: number; expired: number; failed: number; skipped: number };
   finishedAt: string;
 }
 
@@ -85,9 +93,10 @@ export async function runSync(db: Database, config: AppConfig, gowa?: GowaClient
   ).run(jobId, nowIso());
   opsLog(db, "sync_started", { jobId });
 
-  const finish = (result: Omit<SyncResult, "jobId" | "finishedAt">): SyncResult => ({
+  const finish = (result: Omit<SyncResult, "jobId" | "finishedAt" | "media"> & Partial<Pick<SyncResult, "media">>): SyncResult => ({
     jobId,
     finishedAt: nowIso(),
+    media: result.media ?? { downloaded: 0, expired: 0, failed: 0, skipped: 0 },
     ...result,
   });
 
@@ -256,7 +265,61 @@ export async function runSync(db: Database, config: AppConfig, gowa?: GowaClient
       }
     }
 
-    // 5. Inventory snapshot (design §2.4) + job success.
+    // 5. Media: store any media file the archive references but does not
+    //    hold yet. Runs after message rows exist so a media row always
+    //    has its message to point at. A failure (or a source-expired
+    //    file) is recorded on the media row; it never fails the sync.
+    //    Files already stored, and files the source already refused
+    //    (fetch_state = expired), are not re-fetched on every run.
+    const media = { downloaded: 0, expired: 0, failed: 0, skipped: 0 };
+    const pending = db
+      .query(
+        `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length
+         FROM messages m LEFT JOIN media md ON md.message_id = m.id
+         WHERE m.media_type != ''
+           AND m.media_type != 'audio'
+           AND (md.message_id IS NULL OR md.fetch_state NOT IN ('downloaded', 'expired'))
+         ORDER BY m.timestamp ASC`,
+      )
+      .all() as { message_id: string; chat_jid: string; media_type: string; filename: string | null; file_length: number | null }[];
+    for (const row of pending) {
+      try {
+        const state: MediaState = await fetchMediaForMessage(db, config, client, {
+          message_id: row.message_id,
+          chat_jid: row.chat_jid,
+          media_type: row.media_type,
+          filename: row.filename,
+          file_length: row.file_length,
+          local_path: null,
+          fetch_state: null,
+          error: null,
+        });
+        if (state === "downloaded") media.downloaded += 1;
+        else if (state === "expired") media.expired += 1;
+        else media.failed += 1;
+      } catch (err) {
+        // GOWA went away mid-run: record nothing more, keep what is stored.
+        media.failed += 1;
+        opsLog(db, "sync_media_failed", {
+          jobId,
+          chatJid: row.chat_jid,
+          level: "warn",
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        break;
+      }
+    }
+    // Audio/voice notes are listed only in v1 — no transcription, no file.
+    media.skipped = (
+      db
+        .query(
+          `SELECT COUNT(*) AS c FROM messages m LEFT JOIN media md ON md.message_id = m.id
+           WHERE m.media_type = 'audio' AND md.message_id IS NULL`,
+        )
+        .get() as { c: number }
+    ).c;
+
+    // 6. Inventory snapshot (design §2.4) + job success.
     for (const r of results) {
       const counts = db.query(
         "SELECT COUNT(*) AS c, MIN(timestamp) AS earliest, MAX(timestamp) AS latest FROM messages WHERE chat_jid = ?",
@@ -269,9 +332,9 @@ export async function runSync(db: Database, config: AppConfig, gowa?: GowaClient
     db.query("UPDATE digest_jobs SET status = 'succeeded', finished_at = ? WHERE id = ?").run(nowIso(), jobId);
     opsLog(db, "sync_succeeded", {
       jobId,
-      detail: JSON.stringify({ total_fetched: totalFetched, total_inserted: totalInserted }),
+      detail: JSON.stringify({ total_fetched: totalFetched, total_inserted: totalInserted, media }),
     });
-    return finish({ ok: true, chats: results, totalFetched, totalInserted });
+    return finish({ ok: true, chats: results, totalFetched, totalInserted, media });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     const code = err instanceof GowaUnavailable ? "source_disconnected" : "failed";

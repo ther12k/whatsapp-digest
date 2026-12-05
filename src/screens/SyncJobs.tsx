@@ -133,11 +133,11 @@ export function SyncJobs() {
       <div role="note" className="mb-5 flex items-start gap-3 rounded-2xl border border-line bg-card-2/60 px-5 py-4 text-[14px] leading-relaxed text-ink-2">
         <ShieldCheck size={17} className="mt-0.5 shrink-0 text-primary" />
         <span>
-          {gowa?.reachable === false ? (
+          {!gowa || gowa.connected === null ? (
             <>
-              <span className="font-semibold text-ink">Sync paused — GOWA source unavailable.</span> The gateway at {gowa.base_url} is unreachable, so no messages can be fetched. Stored history is untouched. Recovery is a manual QR re-scan on the gateway, outside this app.
+              <span className="font-semibold text-ink">Sync paused — GOWA source unavailable.</span> The gateway is unreachable, so no messages can be fetched. Stored history is untouched. Recovery is a manual QR re-scan on the gateway, outside this app.
             </>
-          ) : gowa?.connected === false ? (
+          ) : gowa.connected === false ? (
             <>
               <span className="font-semibold text-ink">Sync paused — GOWA session disconnected.</span> The gateway answers but the WhatsApp session is logged out. Stored history is untouched. Recovery is a manual QR re-scan on the gateway, outside this app.
             </>
@@ -181,10 +181,10 @@ export function SyncJobs() {
             </span>
           </div>
           <div className="mt-3 text-[15px] font-semibold text-ink">
-            {gowa?.reachable ? (gowa.connected ? 'Connected · read-only' : 'Reachable · session logged out') : 'Unreachable'}
+            {gowa?.connected === true ? 'Connected · read-only' : gowa?.connected === false ? 'Reachable · session logged out' : 'Unreachable'}
           </div>
           <div className="mt-2 text-xs leading-relaxed text-ink-2">
-            {gowa ? `Gateway ${gowa.base_url} · ${gowa.detail ?? ''}` : 'Gateway status unknown.'} Planned read calls: status, chat list, messages, group info, participants. No gateway session writes exist.
+            {gowa ? `Session ${gowa.connected === true ? 'logged in' : gowa.connected === false ? 'logged out' : 'status unknown'}.` : 'Gateway status unknown.'} Read calls: status, chat list, messages, group info, participants, media download. No gateway session writes exist.
           </div>
           <div className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-card-2 px-2.5 py-1.5 text-xs text-ink-2">
             <Lock size={12} className="text-ink-3" /> No write operations exposed

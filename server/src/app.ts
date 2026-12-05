@@ -9,6 +9,8 @@
 //            GET  /api/search
 //            GET  /api/digests
 //            GET  /api/jobs
+//            GET  /api/media, POST /api/media/fetch
+//            GET  /api/media/:id/file            (inline or ?download=1)
 //            POST /api/sync/run
 //            POST /api/backup
 //            GET  /api/export/chat/:jid | /api/export/month/:yyyymm
@@ -21,6 +23,10 @@
 // NO AI generation anywhere in this server: /api/digests reads stored
 // digest windows only. Digest generation is a separate, undecided
 // Gate 1 decision (design §9.4) — there is no model call here.
+//
+// Media files are stored on disk under the same data directory as the
+// database and are served ONLY behind the session guard below. There is
+// no public media URL: /api/media/:id/file without a session answers 401.
 import type { Database } from "bun:sqlite";
 import { Elysia, t } from "elysia";
 import { existsSync, statSync } from "node:fs";
@@ -53,6 +59,7 @@ import {
 } from "./export";
 import { getSettings, putSettings } from "./settings";
 import { GowaClient } from "./gowa";
+import { fetchMediaForMessage, mediaRowFor, readMediaFile } from "./media";
 import { runSync } from "./sync";
 
 export interface AppContext {
@@ -123,6 +130,44 @@ function inclusionFor(db: Database, chat: { jid: string; is_group: number }): st
     .get(chat.jid);
   if (excluded) return "stored_only";
   return chat.is_group === 1 ? "included" : "stored_only";
+}
+
+/**
+ * Message rows as the browser may see them.
+ *
+ * `media_url` is a WhatsApp CDN link carrying its own auth token and
+ * `media_path` is a server filesystem path — neither belongs in a
+ * response. They are replaced by the media delivery state, and the
+ * actual bytes come from /api/media/:id/file behind the same session.
+ */
+function publicMessageRow(row: Record<string, unknown>): Record<string, unknown> {
+  const { media_url: _mediaUrl, media_path: _mediaPath, ...rest } = row;
+  void _mediaUrl;
+  void _mediaPath;
+  return rest;
+}
+
+/** Message rows plus their media delivery state, fetched in one query
+ *  so a media message answers "is the file stored?" without a request
+ *  per row. */
+function withMediaState(db: Database, rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  if (!rows.some((r) => String(r.media_type ?? "") !== "")) return rows.map(publicMessageRow);
+  const ids = rows.map((r) => String(r.id));
+  const placeholders = ids.map(() => "?").join(",");
+  const states = new Map<string, { fetch_state: string | null; bytes: number | null }>();
+  for (const m of db
+    .query(`SELECT message_id, fetch_state, bytes FROM media WHERE message_id IN (${placeholders})`)
+    .all(...ids) as { message_id: string; fetch_state: string | null; bytes: number | null }[]) {
+    states.set(m.message_id, { fetch_state: m.fetch_state, bytes: m.bytes });
+  }
+  return rows.map((row) => {
+    const state = states.get(String(row.id));
+    return {
+      ...publicMessageRow(row),
+      media_fetch_state: state?.fetch_state ?? null,
+      media_bytes: state?.bytes && state.bytes > 0 ? state.bytes : null,
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -411,7 +456,7 @@ export function createApp(config: AppConfig, db: Database) {
             return {
               chat_jid: params.jid,
               total,
-              messages: rows,
+              messages: withMediaState(db, rows),
               next_cursor: hasAfter && last ? encodeCursor(String(last.timestamp), String(last.id)) : null,
               prev_cursor: hasBefore && first ? encodeCursor(String(first.timestamp), String(first.id)) : null,
             };
@@ -465,7 +510,7 @@ export function createApp(config: AppConfig, db: Database) {
                  WHERE ds.body_md LIKE ? OR ds.heading LIKE ? LIMIT 20`,
               )
               .all(`%${q}%`, `%${q}%`);
-            return { query: q, messages, sections, total: (messages as unknown[]).length };
+            return { query: q, messages: withMediaState(db, messages as Record<string, unknown>[]), sections, total: (messages as unknown[]).length };
           })
 
           .get("/api/digests", () => {
@@ -512,6 +557,118 @@ export function createApp(config: AppConfig, db: Database) {
               // No AI generation happens here: digests are read-only
               // until a model/provider is decided (design §9.4).
               generation: "not_configured",
+            };
+          })
+
+          // ---- media: stored files, served only behind this guard ----
+          .get("/api/media", () => {
+            const rows = db
+              .query(
+                `SELECT m.id AS message_id, m.chat_jid, c.name AS chat_name, m.media_type, m.filename,
+                        m.timestamp, m.sender_name, md.fetch_state, md.bytes, md.mime, md.error
+                 FROM messages m
+                 LEFT JOIN media md ON md.message_id = m.id
+                 LEFT JOIN chats c ON c.jid = m.chat_jid
+                 WHERE m.media_type != ''
+                 ORDER BY m.timestamp DESC`,
+              )
+              .all() as Record<string, unknown>[];
+            const counts = { downloaded: 0, expired: 0, failed: 0, pending: 0 };
+            for (const r of rows) {
+              const state = r.fetch_state as string | null;
+              if (state === "downloaded") counts.downloaded += 1;
+              else if (state === "expired") counts.expired += 1;
+              else if (state === "failed") counts.failed += 1;
+              else counts.pending += 1;
+            }
+            return {
+              items: rows.map((r) => ({
+                message_id: r.message_id,
+                chat_jid: r.chat_jid,
+                chat_name: r.chat_name,
+                media_type: r.media_type,
+                filename: r.filename,
+                timestamp: r.timestamp,
+                sender_name: r.sender_name,
+                fetch_state: (r.fetch_state as string | null) ?? "missing",
+                bytes: (r.bytes as number | null) || 0,
+                mime: r.mime,
+                error: r.error,
+                can_open: r.fetch_state === "downloaded",
+                file_url: r.fetch_state === "downloaded" ? `/api/media/${encodeURIComponent(String(r.message_id))}/file` : null,
+              })),
+              counts,
+            };
+          })
+
+          .get("/api/media/:id/file", ({ params, query }) => {
+            const file = readMediaFile(db, config, params.id);
+            if (!file) {
+              return Response.json(
+                { error: "not_found", message: "No stored file for this message." },
+                { status: 404 },
+              );
+            }
+            const disposition = query.download === "1" ? "attachment" : "inline";
+            const safeName = file.filename.replace(/["\\\r\n]/g, "_");
+            return new Response(file.bytes, {
+              headers: {
+                "content-type": file.mime,
+                "content-disposition": `${disposition}; filename="${safeName}"`,
+                "content-length": String(file.bytes.byteLength),
+                // Private reader data: no shared caches, no sniffing.
+                "cache-control": "private, max-age=300",
+                "x-content-type-options": "nosniff",
+              },
+            });
+          })
+
+          .post("/api/media/fetch", async () => {
+            // Download any media message that has no stored file yet.
+            // Same path the sync uses; nothing here reaches WhatsApp by
+            // another route.
+            const pending = db
+              .query(
+                `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length
+                 FROM messages m LEFT JOIN media md ON md.message_id = m.id
+                 WHERE m.media_type != '' AND m.media_type != 'audio'
+                   AND (md.message_id IS NULL OR md.fetch_state NOT IN ('downloaded', 'expired'))
+                 ORDER BY m.timestamp ASC LIMIT 20`,
+              )
+              .all() as { message_id: string; chat_jid: string; media_type: string; filename: string | null; file_length: number | null }[];
+            const result = { attempted: 0, downloaded: 0, expired: 0, failed: 0 };
+            for (const row of pending) {
+              result.attempted += 1;
+              const state = await fetchMediaForMessage(db, config, gowa, {
+                message_id: row.message_id,
+                chat_jid: row.chat_jid,
+                media_type: row.media_type,
+                filename: row.filename,
+                file_length: row.file_length,
+                local_path: null,
+                fetch_state: null,
+                error: null,
+              });
+              if (state === "downloaded") result.downloaded += 1;
+              else if (state === "expired") result.expired += 1;
+              else result.failed += 1;
+            }
+            return { ok: true, ...result };
+          })
+
+          .get("/api/media/:id", ({ params }) => {
+            const row = mediaRowFor(db, params.id);
+            if (!row) return Response.json({ error: "not_found", message: "Unknown media message." }, { status: 404 });
+            return {
+              message_id: row.message_id,
+              media_type: row.media_type,
+              filename: row.filename,
+              file_length: row.file_length,
+              fetch_state: row.fetch_state ?? "missing",
+              error: row.error,
+              mime: (row as unknown as { mime: string | null }).mime,
+              can_open: row.fetch_state === "downloaded",
+              file_url: row.fetch_state === "downloaded" ? `/api/media/${encodeURIComponent(row.message_id)}/file` : null,
             };
           })
 

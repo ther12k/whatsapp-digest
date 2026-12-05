@@ -167,26 +167,26 @@ export function Topbar({ page }: { page: Page }) {
             onClick={() => setGowa((v) => !v)}
             className="flex h-9 items-center gap-2 rounded-full border border-line bg-card px-3.5 text-[13px] font-medium text-ink shadow-xs transition-colors hover:border-line-strong"
           >
-            <span className={cn('h-2 w-2 rounded-full', gowaState?.reachable ? (gowaState.connected ? 'bg-ok' : 'bg-warn') : 'bg-ink-3')} />
-            {gowaState?.reachable ? (gowaState.connected ? 'GOWA connected' : 'GOWA logged out') : 'GOWA not connected'}
+            <span className={cn('h-2 w-2 rounded-full', gowaState?.connected === true ? 'bg-ok' : gowaState?.connected === false ? 'bg-warn' : 'bg-ink-3')} />
+            {gowaState?.connected === true ? 'GOWA connected' : gowaState?.connected === false ? 'GOWA logged out' : 'GOWA not connected'}
             <ChevronDown size={13} className="text-ink-3" />
           </button>
         }
       >
         <div className="flex items-center justify-between">
           <div className="text-sm font-semibold text-ink">GOWA gateway</div>
-          <Badge tone={gowaState?.reachable ? (gowaState.connected ? 'ok' : 'warn') : 'muted'}>
-            {gowaState?.reachable ? (gowaState.connected ? 'Connected' : 'Logged out') : 'Not connected'}
+          <Badge tone={gowaState?.connected === true ? 'ok' : gowaState?.connected === false ? 'warn' : 'muted'}>
+            {gowaState?.connected === true ? 'Connected' : gowaState?.connected === false ? 'Logged out' : 'Not connected'}
           </Badge>
         </div>
         <div className="mt-1 text-xs text-ink-3">
           {gowaState
-            ? `Live status from /api/health · ${gowaState.base_url} · ${gowaState.reachable ? (gowaState.connected ? 'session connected, read-only' : 'gateway answers but the WhatsApp session is logged out — sync paused') : 'gateway unreachable — sync paused'}`
+            ? `Live status from /api/health · ${gowaState.connected === true ? 'session connected, read-only' : gowaState.connected === false ? 'gateway answers but the WhatsApp session is logged out — sync paused' : 'gateway unreachable — sync paused'}`
             : 'Read-only design · status unknown'}
         </div>
         <div className="mt-3 text-[11px] font-medium uppercase tracking-wide text-ink-3">Read-only scope in the design</div>
         <ul className="mt-1.5 space-y-1.5">
-          {['Status', 'Chat list', 'Messages', 'Group info', 'Participants'].map((c) => (
+          {['Status', 'Chat list', 'Messages', 'Group info', 'Participants', 'Media download'].map((c) => (
             <li key={c} className="flex items-center gap-2 text-[13px] text-ink-2">
               <span className="flex h-4 w-4 items-center justify-center rounded-full bg-card-2 text-ink-3">
                 <Check size={10} />
