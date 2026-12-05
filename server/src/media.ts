@@ -453,8 +453,11 @@ async function runInBackground(db: Database, config: AppConfig, client: GowaClie
 export function mediaRowFor(db: Database, messageId: string): (MediaRow & { mime: string | null; bytes: number }) | null {
   const row = db
     .query(
-      `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length, m.media_path AS local_path,
-              md.fetch_state, md.error, md.mime, md.bytes
+      // local_path lives on the MEDIA row (0001/0008), never on messages:
+      // messages.media_path is a legacy column the sync writes NULL. Reading
+      // the wrong one made every stored file look absent to readMediaFile.
+      `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length,
+              md.local_path, md.fetch_state, md.error, md.mime, md.bytes
        FROM messages m LEFT JOIN media md ON md.message_id = m.id
        WHERE m.id = ?`,
     )

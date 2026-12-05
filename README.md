@@ -139,6 +139,8 @@ All routes except `/api/health` and `/api/auth/*` require a session.
 | `POST /api/digests/generate` | Start a digest run for one chat+month (background; poll `/api/digests`) |
 | `POST /api/digests/probe` | One tiny call per configured model — measures which answer, stores nothing |
 | `GET /api/digests/:windowId` | Stored sections + citations + provenance; `?format=md` exports masked Markdown |
+| `POST /api/import/chat` | Upload a phone chat export (`.txt`) + media files (multipart). Dedup by content hash; same store, same masking |
+| `GET /api/import/runs` | Import reports: imported / duplicates / parked lines / media matched and unmatched |
 | `GET /api/jobs` | Real `digest_jobs` + `sync_state` + leases + recent `ops_log` |
 | `POST /api/sync/run` | Manual incremental sync (see below) |
 | `POST /api/backup` | Dated database backup (see below) |
@@ -345,7 +347,7 @@ itself were not part of the rehearsal.
 ## Status
 
 **Deployment status recorded on 2026-12-05:** backend v0.1.0 on ther12k
-(`wac.service`, port 3002, schema v10), verified live by `curl` and a real
+(`wac.service`, port 3002, schema v11), verified live by `curl` and a real
 login. Single store: `history.db` holds messages, media metadata, digests,
 jobs, and settings, with media files on disk next to it under
 `server/data/media/` (never inside the `.db`). Server-side masked exports
@@ -374,6 +376,16 @@ backup/download; a daily cron still needs operator approval.**
   skipped by bulk runs; a single-file fetch can retry it. Turning
   Settings → Privacy → "Store media bodies" off blocks new downloads.
   Voice notes are listed only — no transcription in v1.
+- **Chat-export import** is the path for a number that must never touch
+  GOWA (the main number): upload the phone's "Export chat → Without media"
+  `.txt` plus its media files at Settings → Chat import. Rows land in the
+  same `history.db` with `source = 'import'`; bare-phone names are hashed
+  **at import**, and dedup is by content hash (`timestamp + sender + body +
+  attachment marker`), which the GOWA sync writes too — so re-importing an
+  export, or importing a chat already synced from GOWA, adds 0 rows and is
+  reported as a duplicate. Ambiguous lines and unmatched media are listed
+  in the import report, never guessed. Verified against synthetic fixtures
+  only; a real export is needed before it can be called real-data verified.
 - Storage: **SQLite first, one file, WAL mode** (`server/data/history.db`,
   via `DB_PATH` — a copy of the live gowa-history store, never opened in
   place) — **Turso / libSQL-ready later, NOT PGlite.** Same schema,

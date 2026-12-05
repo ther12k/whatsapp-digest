@@ -283,6 +283,41 @@ export type ApiDigestProbe = {
   }[];
 };
 
+/** One chat-export import run as stored (counts only; no message bodies). */
+export type ApiImportRun = {
+  id: string;
+  period: string;
+  status: string;
+  parsed_messages: number;
+  imported: number;
+  duplicates: number;
+  system_lines: number;
+  parked_lines: number;
+  media_matched: number;
+  media_unmatched: number;
+  notes: string | null;
+  created_at: string;
+  finished_at: string | null;
+  items: { run_id: string; kind: string; line: number | null; detail: string }[];
+};
+
+/** What POST /api/import/chat returns for one upload. */
+export type ApiImportReport = {
+  ok: boolean;
+  run_id: string;
+  chat_jid_hash: string;
+  chat_name: string;
+  period: string;
+  parsed: number;
+  imported: number;
+  duplicates: number;
+  system_lines: number;
+  parked: { line: number; reason: string; text: string }[];
+  already_present: { count: number; from_gowa: number; from_import: number };
+  media: { matched: number; stored: number; unmatched: { filename: string; bytes: number }[] };
+  notes: string[];
+};
+
 export type ApiJobs = {
   jobs: Record<string, unknown>[];
   sync_state: Record<string, unknown>[];
@@ -390,6 +425,30 @@ export const api = {
     }),
   /** One tiny model call per configured model; nothing is stored. */
   digestProbe: () => apiFetch<ApiDigestProbe>('/api/digests/probe', { method: 'POST', body: '{}' }),
+
+  // Chat-export importer (the main-number-safe path). Multipart, so it
+  // cannot use apiFetch — that sets `content-type: application/json`.
+  importChat: async (form: FormData): Promise<ApiImportReport> => {
+    let res: Response;
+    try {
+      res = await fetch('/api/import/chat', { method: 'POST', body: form, credentials: 'include' });
+    } catch (err) {
+      throw new ApiError(0, err instanceof Error ? err.message : 'Network error — is the backend running?');
+    }
+    const text = await res.text();
+    let body: unknown = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = text;
+    }
+    if (!res.ok) {
+      const b = (body ?? {}) as { error?: string; message?: string };
+      throw new ApiError(res.status, b.message ?? `Import failed (${res.status})`, b.error, body);
+    }
+    return body as ApiImportReport;
+  },
+  importRuns: () => apiFetch<{ runs: ApiImportRun[] }>('/api/import/runs'),
   /** Server-built Markdown of a stored digest (masked like every export). */
   digestMarkdown: (windowId: string, includeBodies: boolean) =>
     downloadFile(

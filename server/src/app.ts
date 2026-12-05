@@ -75,6 +75,7 @@ import {
   sectionsFor,
   startDigestRun,
 } from "./digest";
+import { importChatExport } from "./import";
 import { generationConfig, probeModels } from "./llm";
 import { GowaClient } from "./gowa";
 import {
@@ -892,6 +893,78 @@ export function createApp(config: AppConfig, db: Database) {
               );
             }
             return { ok: result.state === "downloaded", ...result, fetch_running: mediaFetchRunning() };
+          })
+
+          // ---- chat-export importer (the main-number-safe path) ----
+          // The MAIN number never goes near GOWA. For its chats the
+          // operator uploads the phone's "Export chat (.txt)" plus the
+          // media folder here; rows land in the same single store. Text
+          // and media travel in one multipart body so a run is atomic.
+          // Elysia parses a multipart body itself and exposes it as
+          // `ctx.body` (a plain object; a file field is a File). Reading
+          // `request.formData()` here throws — the request stream has
+          // already been consumed by that parser.
+          .post("/api/import/chat", async ({ body }) => {
+            const fields = (body ?? {}) as Record<string, unknown>;
+            /** One field or an array of them (repeated `media` entries). */
+            const all = (name: string): unknown[] => {
+              const v = fields[name];
+              if (v === undefined || v === null) return [];
+              return Array.isArray(v) ? v : [v];
+            };
+            const first = (name: string): unknown => all(name)[0];
+            const file = first("file");
+            if (!(file instanceof File)) {
+              return Response.json(
+                { error: "bad_upload", message: "Send a multipart form with `file` (the .txt export) and optional media files." },
+                { status: 400 },
+              );
+            }
+            const chatName = String(first("chat_name") ?? "");
+            const period = String(first("period") ?? "");
+            const selfName = String(first("self_name") ?? "");
+            const mediaFiles: { filename: string; bytes: Uint8Array }[] = [];
+            for (const entry of all("media")) {
+              if (entry instanceof File) {
+                mediaFiles.push({ filename: entry.name, bytes: new Uint8Array(await entry.arrayBuffer()) });
+              }
+            }
+            try {
+              const report = importChatExport(db, config, {
+                chatName,
+                period,
+                text: await file.text(),
+                media: mediaFiles,
+                selfName,
+              });
+              return { ok: true, ...report };
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              return Response.json({ error: "import_refused", message }, { status: 400 });
+            }
+          })
+
+          .get("/api/import/runs", () => {
+            // The report list: counts only, no message bodies. Parked lines
+            // and unmatched media travel with their run.
+            const runs = db
+              .query(
+                `SELECT id, period, status, parsed_messages, imported, duplicates, system_lines,
+                        parked_lines, media_matched, media_unmatched, notes, created_at, finished_at
+                 FROM import_runs ORDER BY created_at DESC LIMIT 20`,
+              )
+              .all() as Record<string, unknown>[];
+            const items = db
+              .query("SELECT run_id, kind, line, detail FROM import_run_items ORDER BY kind, line")
+              .all() as { run_id: string; kind: string; line: number | null; detail: string }[];
+            const byRun = new Map<string, typeof items>();
+            for (const it of items) {
+              if (!byRun.has(it.run_id)) byRun.set(it.run_id, []);
+              byRun.get(it.run_id)!.push(it);
+            }
+            // Run ids are chat hashes + period already; expose neither a JID
+            // nor a phone number.
+            return { runs: runs.map((r) => ({ ...r, items: byRun.get(String(r.id)) ?? [] })) };
           })
 
           .get("/api/media/:id", ({ params }) => {

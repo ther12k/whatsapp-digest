@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowUpRight, BookOpen, Check, Download, KeyRound, Lock, LogOut, Palette, Plug, RefreshCw, Save, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { ArrowUpRight, BookOpen, Check, Download, KeyRound, Lock, LogOut, Palette, Plug, RefreshCw, Save, ShieldCheck, SlidersHorizontal, Upload } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { navigate } from '@/lib/router';
 import { api, type ApiDigestProbe } from '@/lib/api';
@@ -10,12 +10,14 @@ import { PageHeader, ThemePanel } from '@/components/layout/Topbar';
 import { Badge, Button, Card, CardLabel, Input, ParticipantAvatar, Segmented, Select, SettingRow, Switch } from '@/components/ui/primitives';
 import { Note } from '@/components/ui/overlay';
 import { CHUNK_SIZES, GAP_POLICIES, LANGUAGES, MEDIA_WINDOWS, MODELS, MODEL_SUGGESTIONS, RETENTIONS, SEAL_POLICIES, TIMEZONES, WEEK_STARTS } from '@/data/settings';
+import { ChatImportPanel } from './ChatImport';
 
-type Tab = 'general' | 'appearance' | 'digest' | 'privacy' | 'connection' | 'export' | 'account';
+type Tab = 'general' | 'appearance' | 'digest' | 'import' | 'privacy' | 'connection' | 'export' | 'account';
 const TABS: Array<{ id: Tab; label: string; icon: ReactNode }> = [
   { id: 'general', label: 'General', icon: <SlidersHorizontal size={15} /> },
   { id: 'appearance', label: 'Appearance', icon: <Palette size={15} /> },
   { id: 'digest', label: 'Digest policy', icon: <BookOpen size={15} /> },
+  { id: 'import', label: 'Chat import', icon: <Upload size={15} /> },
   { id: 'privacy', label: 'Privacy & data', icon: <ShieldCheck size={15} /> },
   { id: 'connection', label: 'Connection', icon: <Plug size={15} /> },
   { id: 'export', label: 'Export & backup', icon: <Download size={15} /> },
@@ -25,6 +27,7 @@ const TITLES: Record<Tab, [string, string]> = {
   general: ['General preferences', 'The basics that shape your workspace.'],
   appearance: ['Appearance', 'Theme, accent, and ledger density saved on this device.'],
   digest: ['Digest policy', 'What gets summarized, when windows close, and how gaps are handled.'],
+  import: ['Chat import', 'Load a phone text export plus its media — the path for a number that never touches GOWA.'],
   privacy: ['Privacy & data', 'What stays local, what is hashed, and what is never exported.'],
   connection: ['Connection', 'How this workspace talks to WhatsApp — read-only, always.'],
   export: ['Export & backup', 'Review message exports before sharing. Database backups contain unredacted data.'],
@@ -404,6 +407,8 @@ export function Settings({ params }: { params: Record<string, string> }) {
               </SettingRow>
             </div>
           )}
+
+          {tab === 'import' && <ChatImportPanel />}
 
           {tab === 'privacy' && (
             <div className="divide-y divide-line">

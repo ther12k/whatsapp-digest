@@ -23,7 +23,7 @@
 //   every run. Media failures never fail the message sync.
 import type { Database } from "bun:sqlite";
 import type { AppConfig } from "./config";
-import { newId, nowIso, opsLog } from "./db";
+import { messageContentHash, newId, nowIso, opsLog } from "./db";
 import { GowaClient, GowaUnavailable } from "./gowa";
 import { countPendingMedia, fetchPendingMedia, pendingMediaRows, startMediaFetch, type MediaFetchCounts } from "./media";
 
@@ -70,8 +70,9 @@ const WORKER_ID = "digest-worker-1";
 
 const INSERT_MESSAGE = `INSERT OR IGNORE INTO messages
   (id, chat_jid, sender_jid, sender_name, content, media_type, filename,
-   media_path, file_length, is_from_me, timestamp, source_device, source_account, fetched_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'main', 'Kira', ?)`;
+   media_path, file_length, is_from_me, timestamp, source_device, source_account, fetched_at,
+   source, content_hash)
+  VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'main', 'Kira', ?, 'gowa', ?)`;
 
 function acquireLease(db: Database): boolean {
   const now = nowIso();
@@ -232,6 +233,13 @@ export async function runSync(
               m.isFromMe ? 1 : 0,
               m.timestamp,
               nowIso(),
+              messageContentHash({
+                timestamp: m.timestamp,
+                senderName: m.senderName,
+                senderJid: m.senderJid,
+                content: m.content,
+                filename: m.filename,
+              }),
             );
             n += r.changes;
           }
