@@ -194,6 +194,10 @@ export type ApiDigestGeneration = {
   primary: string;
   submodel: string;
   fallbacks: string[];
+  /** Label used for model ids with no vendor/ prefix (DIGEST_MODEL_PROVIDER). */
+  provider: string;
+  /** Where each value came from: an env var, the app setting, or the default. */
+  sources: { orchestrator: 'env' | 'app' | 'default'; subagent: 'env' | 'app' | 'default'; fallbacks: 'env' | 'app' | 'default'; baseUrl: 'env' | 'app' | 'default' };
   api_key_present: boolean;
   running: boolean;
   running_period: string | null;

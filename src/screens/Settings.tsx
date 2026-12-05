@@ -319,7 +319,10 @@ export function Settings({ params }: { params: Record<string, string> }) {
                 <Note tone={gen?.configured ? 'ok' : 'info'}>
                   {gen
                     ? gen.configured
-                      ? `Generation is ready: ${gen.primary}${gen.submodel ? ` (submodel ${gen.submodel})` : ''}${gen.fallbacks.length ? `, fallback ${gen.fallbacks.join(', ')}` : ''} via ${gen.base_url}. Saved here, applied on the next run — no redeploy.`
+                      ? `Generation is ready: ${gen.primary}${gen.submodel ? ` (subagent ${gen.submodel})` : ''}${gen.fallbacks.length ? `, fallback ${gen.fallbacks.join(', ')}` : ''} via ${gen.base_url}, provider ${gen.provider}. ` +
+                        (Object.values(gen.sources).includes('env')
+                          ? 'Some values come from server environment variables, which win over these fields until the env var is removed.'
+                          : 'Applied on the next run — no redeploy.')
                       : `Generation is not ready: ${gen.problem}`
                     : 'Generation settings have not loaded yet.'}
                   {gen && !gen.api_key_present && ' The API key is a server environment variable (DIGEST_API_KEY); it is never stored in this database or sent to the browser.'}
@@ -331,13 +334,13 @@ export function Settings({ params }: { params: Record<string, string> }) {
               <SettingRow label="API base URL" description="OpenAI-compatible endpoint. The API key comes from the server environment.">
                 <Input value={s.digestApiBaseUrl} onChange={(e) => set({ digestApiBaseUrl: e.target.value })} className="w-[320px]" placeholder="https://…/v1" />
               </SettingRow>
-              <SettingRow label="Orchestrator model" description="Writes the final digest. Provider prefix comes from the model id (e.g. glm/glm-5.4).">
+              <SettingRow label="Orchestrator model" description={`Writes the final digest. Provider prefix comes from the model id (e.g. glm/glm-5.4).${gen ? ` Source: ${gen.sources.orchestrator}.` : ''}`}>
                 <Input list="digest-models" value={s.digestPrimaryModel} onChange={(e) => set({ digestPrimaryModel: e.target.value })} className="w-[260px]" placeholder="glm/glm-5.4" />
               </SettingRow>
-              <SettingRow label="Submodel" description="Writes the per-chunk summaries when a month is too large for one call.">
+              <SettingRow label="Subagent model" description={`Writes the per-chunk summaries when a month is too large for one call.${gen ? ` Source: ${gen.sources.subagent}.` : ''}`}>
                 <Input list="digest-models" value={s.digestSubmodelModel} onChange={(e) => set({ digestSubmodelModel: e.target.value })} className="w-[260px]" placeholder="ccs/gpt-6-luna" />
               </SettingRow>
-              <SettingRow label="Fallback models" description="Comma-separated, tried in order when the primary is rate-limited or fails.">
+              <SettingRow label="Fallback models" description={`Comma-separated, tried in order when the orchestrator is rate-limited or fails.${gen ? ` Source: ${gen.sources.fallbacks}.` : ''}`}>
                 <Input list="digest-models" value={s.digestFallbackModels} onChange={(e) => set({ digestFallbackModels: e.target.value })} className="w-[260px]" placeholder="ccs/gpt-6-luna" />
               </SettingRow>
               <datalist id="digest-models">

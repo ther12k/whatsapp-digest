@@ -102,6 +102,34 @@ Live state on 2026-12-05 (verified by `curl` + a real browser login):
 - Older months for the other chats (IM3, Meta AI, the direct chats) have
   no digest and remain labelled "Not yet generated".
 
+## Digest provenance (verified 2026-12-05)
+
+Both stored digests are **real model summaries**, not placeholders:
+
+| Month | Status | Version | Sections | Citations | Distinct messages cited | Model |
+|---|---|---|---|---|---|---|
+| 2026-11 | closed | 1 | 4 | 43 | 32 of 57 | `ccs/gpt-6-luna` |
+| 2026-12 | open | 2 | 3 | 10 | 9 of 15 | `ccs/gpt-6-luna` |
+
+- `model_provenance` carries the model, provider, prompt version
+  (`digest-p1`), input message count and generation time for each window;
+  `digest_jobs` carries the run's token usage (Nov: 5 814 prompt + 681
+  completion; Dec: 2 265 + 376 and + 429 across two builds).
+- Every citation resolves to a stored message of that chat and month
+  (0 unresolvable). Exhibit codes match the message's stored position.
+- The configured orchestrator is `glm/glm-5.4`, but it hit its 9Router
+  five-hour quota on every real run, so the fallback `ccs/gpt-6-luna`
+  wrote both digests. The rows say so; nothing claims GLM produced them.
+
+## Test layers
+
+1. `cd server && bun test` — 85 pass, 0 fail, 2 skipped (the opt-in live
+   tests). Stub model endpoint, temp SQLite, no network.
+2. `npx playwright test --config playwright.config.ts` — 9 pass. Loopback,
+   synthetic fixtures, real backend + built bundle in Chromium.
+3. `DIGEST_LIVE_TEST=1 … bun test test/live-digest.test.ts` — opt-in only,
+   real 9Router, never in CI.
+
 ## Not done
 
 - **Scheduling.** No cron/systemd timer exists for the 3-hour sync, the
