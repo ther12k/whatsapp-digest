@@ -34,6 +34,7 @@ import {
   type LlmResult,
   type ModelRole,
 } from "./llm";
+import { maskChatName, maskSenderName } from "./export";
 import { getSettings } from "./settings";
 
 export const PROMPT_VERSION = "digest-p1";
@@ -750,8 +751,11 @@ export function generationState(db: Database): {
 /**
  * Markdown export of a stored digest, built server-side so it can only say
  * what the store holds. Citations print as `E-<n>` plus the message id; the
- * excerpt goes through the same masking as message exports, and the bodies
- * are omitted entirely when the privacy setting says so.
+ * excerpt goes through the same masking as message exports, sender and chat
+ * names get the same bare-phone hashing as every other export, and the
+ * bodies are omitted entirely when the privacy setting says so. The
+ * filename is built from the (masked) chat name — never the raw JID, whose
+ * digits can be a phone number.
  */
 export function digestMarkdownExport(
   db: Database,
@@ -769,6 +773,7 @@ export function digestMarkdownExport(
   if (sections.length === 0) return null;
   const prov = provenanceFor(db, windowId);
   const codes = exhibitCodes(db, win.chat_jid, win.period_start);
+  const chatName = maskChatName(win.chat_name ?? "");
   const lines: string[] = [
     `# ${win.period_start} — Digest`,
     "",
@@ -778,7 +783,7 @@ export function digestMarkdownExport(
     "",
     "| Field | Value |",
     "|---|---|",
-    `| Chat | ${win.chat_name ?? "chat"} |`,
+    `| Chat | ${chatName.value || "chat"} |`,
     `| Window | ${win.period_start} → ${win.period_end} |`,
     `| Status | ${win.status} |`,
     `| Version | v${win.version} |`,
@@ -790,6 +795,9 @@ export function digestMarkdownExport(
     `| Export policy | ${opts.includeBodies ? "message text included; review before sharing" : "message text omitted"} |`,
     "",
   ];
+  if (chatName.masked) {
+    lines.push("> The chat name is a bare phone number; it is shown as its SHA-256 hash.", "");
+  }
   for (const s of sections) {
     lines.push(`## ${String(s.position).padStart(2, "0")} ${s.heading}`, "");
     lines.push(s.body_md, "");
@@ -813,9 +821,12 @@ export function digestMarkdownExport(
             ? `[${row.media_type}${row.filename ? `: ${row.filename}` : ""}]`
             : "_no text in stored row_"
         : "_omitted by privacy policy_";
-      lines.push(`- **${codes.get(c.message_id) ?? c.code}** · ${row.id} · ${row.sender_name ?? "Unknown"} · ${row.timestamp.slice(0, 16).replace("T", " ")} — ${body}`);
+      lines.push(`- **${codes.get(c.message_id) ?? c.code}** · ${row.id} · ${maskSenderName(row.sender_name) ?? "Unknown"} · ${row.timestamp.slice(0, 16).replace("T", " ")} — ${body}`);
     }
   }
   lines.push("");
-  return { filename: `digest-${win.period_start}-${win.chat_jid.replace(/[^a-zA-Z0-9]+/g, "").slice(0, 12)}.md`, markdown: lines.join("\n") };
+  return {
+    filename: `digest-${win.period_start}-${(chatName.value || "chat").replace(/[^a-zA-Z0-9]+/g, "").slice(0, 12)}.md`,
+    markdown: lines.join("\n"),
+  };
 }
