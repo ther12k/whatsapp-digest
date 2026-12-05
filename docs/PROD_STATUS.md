@@ -78,9 +78,27 @@ in `history.db` or sent to the browser.
 - The Markdown export of a digest is built server-side from stored rows and
   goes through the same masking as message exports.
 
-Nothing in this section existed in the deployed build before the
-2026-12-05 deploy; the live state is recorded in the verification section
-of the deploy report.
+Live state on 2026-12-05 (verified by `curl` + a real browser login):
+
+| Month | Chat | State | Version | Sections | Citations | Model |
+|---|---|---|---|---|---|---|
+| 2026-11 | M2MPD Team | Sealed (closed) | v1 | 4 | 43 | `ccs/gpt-6-luna` |
+| 2026-12 | M2MPD Team | Open (rebuildable) | v2 | 3 | 10 | `ccs/gpt-6-luna` |
+
+- The November run stored 4 sections citing 43 of the 57 stored messages;
+  every citation resolves to a message of that chat and month (checked
+  against the store) and every exhibit code matches its message position.
+- December was generated, then rebuilt once to prove the open-month path:
+  same window row, version 2, sections replaced. November v1 was untouched.
+- `glm/glm-5.4` (the configured orchestrator) answered a probe but hit its
+  five-hour quota cap on the real November payload, so the fallback
+  `ccs/gpt-6-luna` wrote both digests. The run rows record that honestly:
+  `digest_jobs.provider = ccs`, `model = ccs/gpt-6-luna`.
+- Measured cost of the November payload: 57 messages, 13 862 characters of
+  message text, 5 694 prompt + 681 completion tokens, 17.7 s (via Luna).
+  December: 15 messages, 2 265 + 379 tokens.
+- Older months for the other chats (IM3, Meta AI, the direct chats) have
+  no digest and remain labelled "Not yet generated".
 
 ## Not done
 
