@@ -1,0 +1,280 @@
+# WhatsApp Digest
+
+A read-only WhatsApp conversation ledger with traceable monthly digests.
+
+This repository holds the **frontend UI** (Vite + React + TypeScript,
+Tailwind) and the **production backend** (Bun + Elysia, SQLite) under `server/`.
+The UI reads messages, chats, participants, jobs, schema, and settings
+from the backend API (`/api/*`) and its SQLite store, `history.db`.
+Archive-specific message excerpts and identifiers have been removed from
+the current frontend. Digest generation is not configured, and the current
+tree contains no real WhatsApp history database. Earlier public commits
+contain message bodies labeled as source material; removing them from the
+current tree does not remove them from Git history.
+
+## Single store — the rule
+
+**On ther12k, `/home/opc/wac/server/data/history.db` is the only store**
+for messages, media metadata, digests, jobs, and settings. There is no
+second live copy anywhere:
+
+- **Settings** live in the `app_settings` table (migration `0007`),
+  read/written only through `GET`/`PUT /api/settings`. The old browser
+  `localStorage` settings copy is retired. (Theme + accent stay
+  device-local in `localStorage`: a pre-login display preference, not
+  workspace data or policy.)
+- **Media files** stay on disk (`server/data/media/`); only their
+  metadata (filename, type, size) is in the DB.
+- **Dev copies are dev-only:** if using a copy of a history store for local
+  development, never open or modify the live file in place. Tests use an
+  isolated temporary database with synthetic data.
+- **Exports** are built server-side from `history.db` (see "Export" below).
+  Some passcodes and tokens in message text are masked as `[REDACTED]`;
+  review exports before sharing because masking is not exhaustive.
+
+The production runbook is [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
+[CI](.github/workflows/ci.yml) checks the frontend and backend on pushes
+and pull requests to `main`.
+
+## Screens
+
+- **Overview** — archive health, stat cards, recent digests, logbook
+- **Chats** — WhatsApp-style reader (All / Media / Cited / Starred, sender filter,
+  in-chat search, jump-to-date, chat info, media lightbox, export)
+- **Digests** — monthly readers and authenticated exports; generation is not
+  configured
+- **Search** — archive search with highlighting and exhibit drawer
+- **Sync & Jobs** — worker lease, reconciliation, Pause / Resume / Retry, job detail
+- **Data model** — schema register (20 tables in 3 layers)
+- **Settings & Policy** — General / Appearance / Digest policy / Privacy / Connection / Export & backup / Account; settings are stored in `history.db`, exports and the backup download live here
+- **Login gate** — server-side password setup and session authentication.
+
+Also: sidebar + topbar, ⌘K command palette, Light / Dark / System ×
+Lime / Ocean / Violet themes.
+
+## Stack
+
+- Frontend: Vite 7 + React 19 + TypeScript + Tailwind 4 + lucide-react
+- Backend: Bun 1.4 + Elysia 1.4 + SQLite (`bun:sqlite`, Turso-ready)
+  — see "Backend" below. (The design doc says "Elysia 2"; no Elysia 2.x
+  exists on npm yet — latest is 1.4.x, which is what is pinned.)
+- WhatsApp source: GOWA (go-whatsapp-web-multidevice), read-only, 5 calls
+- Deployment target: ther12k, subdomain `wac.rizeva.my.id`
+
+## Run locally
+
+Use Node.js 22.12 or later (CI uses Node 22) and Bun 1.4 or later.
+
+```bash
+npm install
+npm run dev     # Vite dev server
+npm run build   # production build (single-file output)
+npm run preview
+```
+
+The frontend calls `/api/*` on the same origin. For a local run, build the
+frontend and open `http://127.0.0.1:3002` through the backend; the Vite dev
+server does not proxy API requests. Keep local configuration in `server/.env`
+when starting Bun from `server/`.
+
+## Backend
+
+`server/` contains the Bun + Elysia + SQLite (`bun:sqlite`) backend.
+It serves the API under `/api/*` and the built frontend statically from
+`dist/` when present (otherwise pages answer 503 telling you to run
+`npm run build` first).
+
+### Run it
+
+```bash
+cd server
+bun install
+
+# Optional: place a COPY of an existing history store at server/data/history.db.
+# Never open or modify the live file in place. If absent, startup creates an empty DB.
+
+cp ../.env.example .env      # fill in APP_SESSION_SECRET (required in prod)
+bun run src/index.ts          # API on http://127.0.0.1:3002
+```
+
+On first start the server applies numbered migrations (`server/src/migrations/`,
+0001 core adopted as-is → 0007 settings) and takes a dated backup before migrating
+a non-empty database. A live store that drifted from `schema.sql` gets its
+missing core columns added (currently `chats.earliest_message_time`,
+`chats.backfill_done`) — additive only, logged, never a rewrite. It also
+takes a startup backup if none exists for today yet (see "Backup").
+
+### Auth (real, server-side)
+
+- `POST /api/auth/setup` — first run only; sets the admin password.
+  **The first admin password is set by the operator on first run; there
+  is no default password anywhere.** Returns 409 once set.
+- `POST /api/auth/login` — session cookie (`wd_session`, httpOnly,
+  SameSite=Lax, HMAC-signed with `APP_SESSION_SECRET`). Sessions are
+  stored server-side in SQLite; the cookie is only a signed token.
+  Login is rate-limited: 5 failed attempts per 15 minutes per IP, then
+  429. A successful login clears that IP's failures.
+- `POST /api/auth/logout` — deletes the server-side session, clears the cookie.
+- `POST /api/auth/change-password` — requires a session; verifies the
+  current password and invalidates all other sessions.
+- `APP_SESSION_SECRET` unset + `NODE_ENV=production` → the server
+  refuses to start. In development, an ephemeral secret is generated and
+  sessions are invalidated on restart.
+
+### API
+
+All routes except `/api/health` and `/api/auth/*` require a session.
+
+| Route | Purpose |
+|---|---|
+| `GET /api/health` | Status, schema version, DB counts, GOWA reachability |
+| `GET /api/auth/status` | `setup_required`, `authenticated` |
+| `GET /api/chats` | Chat list with coverage + inclusion state |
+| `GET /api/chats/:jid` | Chat detail, participants, months |
+| `GET /api/chats/:jid/messages?limit=&cursor=&direction=&sender=&q=&view=` | Timeline, cursor-paginated; `view` = `all` \| `media` \| `cited` \| `starred` |
+| `GET /api/search?q=&type=&chat=` | FTS5 search across messages (+ digest sections) |
+| `GET /api/digests` | Stored digest windows only — **no AI generation** |
+| `GET /api/jobs` | Real `digest_jobs` + `sync_state` + leases + recent `ops_log` |
+| `POST /api/sync/run` | Manual incremental sync (see below) |
+| `POST /api/backup` | Dated database backup (see below) |
+| `GET /api/settings` | Workspace settings from `history.db` (`app_settings`) |
+| `PUT /api/settings` | Store a partial settings update (known keys, right types only; unknown/invalid keys reported as `ignored`) |
+| `GET /api/export/chat/:jid?format=json\|md` | Export one chat's messages (JSON or Markdown, masked — see "Export" below) |
+| `GET /api/export/month/:yyyymm?format=json\|md` | Export one Jakarta-calendar month's messages, e.g. `202611` (Nov 2026), `202612` (Dec 2026) |
+| `GET /api/export/backup` | Download a fresh `VACUUM INTO` copy of `history.db` with a dated filename (never the live file) |
+| `GET /api/schema` | Schema register (tables, columns, row counts) |
+| `POST /api/messages/:id/star` | Star / unstar a message (reader state, never a WhatsApp write) |
+
+### Sync (real)
+
+`POST /api/sync/run` (authed) or the CLI `bun run src/sync-cli.ts`
+runs one incremental sync: connection-status check first, then per chat
+`GET /chat/:jid/messages` → `INSERT OR IGNORE` (dedupe by message id),
+`sync_state` checkpoints, group participants refresh, inventory snapshot.
+A scheduler hook for the proposed every-3h run is the CLI itself — no cron
+is created here; run `bun run src/sync-cli.ts` from your scheduler when
+approved (exit 0 = ok, 1 = GOWA unavailable/disconnected, 2 = other failure).
+
+- If GOWA is unreachable or logged out, nothing is marked synced: the job
+  moves to `paused` with `source_disconnected`, the endpoint answers
+  503 `source_unavailable`, and no messages are invented. Reconnect is
+  manual QR re-scan on the gateway outside this app; the next run resumes from
+  the stored checkpoint. A month is never auto-closed by sync.
+- Backfill of older history (`POST /chat/:jid/history`) is **not** used:
+  it is outside the design's §3.3 allowlist (5 reads only), so sync pulls
+  only what `GET /chat/:jid/messages` returns. Older history already in
+  the store stays untouched.
+
+### Backup
+
+`POST /api/backup` (authed) or `bun run src/backup-cli.ts [reason]`
+takes a dated copy via `VACUUM INTO` (a consistent copy, not a raw WAL
+file copy) into `server/backups/`, named
+`digest-YYYY-MM-DD-HHMMSS-<reason>.db`. The run records media file count
+and size in `ops_log`. **Database only:** media files are not inside the
+`.db` — copy `server/data/media/` alongside it for a full restore.
+Backups are also taken automatically before migrations on a non-empty
+database and (by design) before closing a month. The server also takes a
+backup on start if none exists for today yet (`daily-startup` reason) —
+no cron is created for this; a daily scheduled backup still needs
+operator approval (see runbook §4). Retention and off-host
+copies are still open decisions (design §7 #9).
+
+### Export (server-side, authenticated, masked)
+
+`GET /api/export/chat/:jid` and `GET /api/export/month/:yyyymm`
+(`?format=json|md`, default JSON) export stored messages from
+`history.db`; `GET /api/export/backup` downloads a fresh `VACUUM INTO`
+copy of the database with a dated filename. The UI exposes these in
+Settings → Export & backup (chat/month picker, format, download button,
+backup download) and in Digests (one-click month export). All three
+endpoints require a session (401 otherwise).
+
+**Masking rule** (in `server/src/export.ts`, applied to every message
+body in every JSON/Markdown export):
+1. Labelled secrets — `passcode: …`, `pwd=…`, `password: …`,
+   `token: …`, `api-key=…`, `secret: …` (case-insensitive) — label kept,
+   value replaced with `[REDACTED]`.
+2. Join-URL parameters — `?pwd=…`, `&pwd=…`, `?p=…` (Teams),
+   `signature=…` in any URL — value replaced with `[REDACTED]`.
+3. `Meeting ID:` lines are **not** masked (an ID alone joins nothing
+   without the passcode, which rules 1–2 remove).
+
+**Export limitations:** chat and month exports read message and chat data,
+not `auth_settings`, `sessions`, `login_attempts`, or environment variables.
+The masking rules above are not guaranteed to catch every credential or
+sensitive detail in message content. Sender and chat JIDs are replaced with
+SHA-256 hashes; these are pseudonyms, not anonymization. Review exports
+before sharing. The database backup download is a complete database copy,
+including message and authentication data, and must be protected accordingly.
+
+### Tests
+
+```bash
+cd server
+bun test
+```
+
+The smoke suite starts the server with a temporary database containing
+synthetic data and points GOWA at an unreachable local port. It exercises
+authentication, search, sync failure, settings, exports, and backup.
+
+## Fonts note
+
+The frontend loads IBM Plex Sans, IBM Plex Mono, and Source Serif 4 from
+the `@fontsource/*` packages installed by `npm ci`. Vite bundles the
+Latin-subset font files into the single-file build; no font binaries need
+to be committed.
+
+## Secrets — read this
+
+**This repo is public. Never commit a secret.**
+
+- No `.env`, real API keys, passwords, tokens, SSH keys, `history.db`,
+  or real WhatsApp message data.
+- `.env.example` contains placeholders only.
+- Real credentials live in **GitHub repository secrets** (Settings →
+  Secrets and variables → Actions), never in the repo, and are injected
+  into GitHub Actions / deployment environments only.
+- Secret names to set when the backend / deployment needs them (values
+  intentionally not listed here — set them in GitHub, never in a file):
+  - `GOWA_BASE_URL` — GOWA gateway URL (not a secret value, set as a variable)
+  - `GOWA_API_KEY` — GOWA API key, if/when the gateway requires one
+  - `DIGEST_MODEL_PROVIDER` — digest model provider name
+  - `DIGEST_MODEL` — digest model name
+  - `DIGEST_API_KEY` — digest model provider API key
+  - `APP_SESSION_SECRET` — session secret for real server-side login
+    (required before any public deployment with real auth)
+
+## Status
+
+**Deployment status recorded on 2026-12-05:** backend v0.1.0 on ther12k
+(`wac.service`, port 3002, schema v7). This checkout has not verified
+that deployment. Single store: `history.db` holds messages, media metadata,
+digests, jobs, and settings (migration 0007); server-side exports
+(chat/month JSON+Markdown, backup download) live in Settings and
+Digests. Daily backup currently = backup-on-server-start if none today
++ manual backup/download; a daily cron still needs operator approval.**
+
+- Frontend UI, production runbook ([`docs/RUNBOOK.md`](docs/RUNBOOK.md)),
+  and [CI](.github/workflows/ci.yml): typecheck, frontend build, and backend
+  tests; lint and extra smoke tests run when configured.
+- The Bun + Elysia backend (`server/`) provides server-side login,
+  read-only GOWA sync with checkpoints, FTS5 search, stored-digest reads,
+  jobs, VACUUM INTO backups, settings, and masked exports. Still to come: the approved every-3h
+  scheduler (CLI hook exists, no cron created) and the approved daily
+  backup cron (startup backup + manual download exist; no cron created).
+- Storage: **SQLite first, one file, WAL mode** (`server/data/history.db`,
+  via `DB_PATH` — a copy of the live gowa-history store, never opened in
+  place) — **Turso / libSQL-ready later, NOT PGlite.** Same schema,
+  driver change only, when that move happens.
+- **Digest AI generation is OUT of scope for this pass.** Model/provider,
+  cost, token budget, and chunk size are TBD from a measured November
+  smoke test — no AI calls exist yet, and Settings shows model/provider
+  as "Not decided yet".
+- Deployment target: ther12k, `wac.service` on port 3002 (127.0.0.1
+  only), subdomain `wac.rizeva.my.id` via NPM. Real server-side login is
+  now live in the backend, but until the deployment itself is verified,
+  keep it behind NPM Basic Auth as well. See the runbook §"Read this
+  first" and §10 (pre-production checklist) before treating any
+  deployment as live.

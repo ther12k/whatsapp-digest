@@ -1,0 +1,1 @@
+{"compilerOptions":{"lib":["ESNext"],"module":"ESNext","moduleResolution":"bundler","noEmit":true,"skipLibCheck":true,"strict":true,"target":"ESNext","typeRoots":["./node_modules/@types","./node_modules"],"types":["bun-types","node"]},"include":["src","test"]}

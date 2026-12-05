@@ -1,0 +1,56 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+
+# Build output
+dist/
+dist-ssr/
+*.local
+
+# Environment / secrets — NEVER commit real values
+.env
+.env.*
+!.env.example
+
+# Databases and local data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# App data directories — database, media, exports, backups (never committed)
+data/
+backups/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Server data (dev database copy, backups) — never committed
+server/data/
+server/backups/
+server/.env
+
+# Binary font files (woff2) are vendored locally from @fontsource
+# packages and cannot be pushed via the GitHub snapshot connector,
+# which only accepts UTF-8 text files. They are excluded here so
+# `git push` from a local checkout does not accidentally include
+# them unless the maintainer adds them deliberately.
+src/assets/fonts/*.woff2

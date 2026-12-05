@@ -1,0 +1,713 @@
+// Elysia API for WhatsApp Digest.
+//
+// Routes (design doc §5, adapted — see README "Deviations"):
+//   Public:  GET  /api/health
+//            GET  /api/auth/status
+//            POST /api/auth/setup | login | logout
+//   Authed:  POST /api/auth/change-password
+//            GET  /api/chats, /api/chats/:jid, /api/chats/:jid/messages
+//            GET  /api/search
+//            GET  /api/digests
+//            GET  /api/jobs
+//            POST /api/sync/run
+//            POST /api/backup
+//            GET  /api/export/chat/:jid | /api/export/month/:yyyymm
+//            GET  /api/export/backup
+//            GET  /api/settings | PUT /api/settings
+//            GET  /api/schema
+//            POST /api/messages/:id/star
+//   Pages:   GET  /* — built frontend from dist/ if present, else 503.
+//
+// NO AI generation anywhere in this server: /api/digests reads stored
+// digest windows only. Digest generation is a separate, undecided
+// Gate 1 decision (design §9.4) — there is no model call here.
+import type { Database } from "bun:sqlite";
+import { Elysia, t } from "elysia";
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import type { AppConfig } from "./config";
+import {
+  createSession,
+  deleteSession,
+  getSession,
+  isAdminSetup,
+  isLoginLockedOut,
+  LOGIN_WINDOW_MS,
+  makeSessionCookieValue,
+  MAX_LOGIN_FAILURES,
+  parseSessionCookie,
+  recordLoginAttempt,
+  SESSION_COOKIE,
+  setAdminPassword,
+  verifyAdminPassword,
+  type Session,
+} from "./auth";
+import { jakartaMonth, nowIso, opsLog, schemaVersion, sha256Hex } from "./db";
+import { runBackup } from "./backup";
+import {
+  buildJsonExport,
+  buildMarkdownExport,
+  fetchChatMessages,
+  fetchMonthMessages,
+  parseMonthParam,
+} from "./export";
+import { getSettings, putSettings } from "./settings";
+import { GowaClient } from "./gowa";
+import { runSync } from "./sync";
+
+export interface AppContext {
+  config: AppConfig;
+  db: Database;
+}
+
+type Ctx = AppContext & {
+  request: Request;
+  server: { requestIP?: (req: Request) => { address: string } | null } | null;
+  cookie: Record<string, { value?: unknown; set: (o: Record<string, unknown>) => void; remove: () => void }>;
+};
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+function clientIp(ctx: { request: Request; server: Ctx["server"] }): string {
+  const forwarded = ctx.request.headers.get("x-forwarded-for");
+  if (forwarded) return forwarded.split(",")[0]!.trim();
+  try {
+    return ctx.server?.requestIP?.(ctx.request)?.address ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function cookieValue(cookie: Ctx["cookie"], name: string): string | undefined {
+  const v = cookie[name]?.value;
+  return typeof v === "string" ? v : undefined;
+}
+
+function currentSession(ctx: Ctx, config: AppConfig, db: Database): Session | null {
+  const raw = cookieValue(ctx.cookie, SESSION_COOKIE);
+  const token = parseSessionCookie(raw, config.sessionSecret);
+  if (!token) return null;
+  return getSession(db, token);
+}
+
+function unauthenticatedResponse(): Response {
+  return Response.json({ error: "unauthorized", message: "Login required." }, {
+    status: 401,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function encodeCursor(timestamp: string, id: string): string {
+  return Buffer.from(`${timestamp}|${id}`, "utf8").toString("base64url");
+}
+
+function decodeCursor(cursor: string): { timestamp: string; id: string } | null {
+  try {
+    const decoded = Buffer.from(cursor, "base64url").toString("utf8");
+    const sep = decoded.lastIndexOf("|");
+    if (sep <= 0) return null;
+    return { timestamp: decoded.slice(0, sep), id: decoded.slice(sep + 1) };
+  } catch {
+    return null;
+  }
+}
+
+/** Inclusion state for the UI vocabulary (§4.6): Included / Stored only. */
+function inclusionFor(db: Database, chat: { jid: string; is_group: number }): string {
+  const excluded = db
+    .query(
+      "SELECT 1 FROM policy_exclusions WHERE scope = 'chat' AND chat_jid = ? AND revoked_at IS NULL LIMIT 1",
+    )
+    .get(chat.jid);
+  if (excluded) return "stored_only";
+  return chat.is_group === 1 ? "included" : "stored_only";
+}
+
+// ---------------------------------------------------------------------------
+// app factory
+// ---------------------------------------------------------------------------
+
+export function createApp(config: AppConfig, db: Database) {
+  const gowa = new GowaClient(config);
+
+  const app = new Elysia()
+    .onError(({ code, error }) => {
+      if (code === "VALIDATION") {
+        return Response.json({ error: "validation_error", message: String(error) }, { status: 400 });
+      }
+      if (code === "NOT_FOUND") {
+        return Response.json({ error: "not_found" }, { status: 404 });
+      }
+      console.error("[api] unhandled error:", error);
+      return Response.json({ error: "internal_error" }, { status: 500 });
+    })
+
+    // ---- public: health -------------------------------------------------
+    // Unauthenticated, so it must not disclose the store path, row counts,
+    // or upstream URLs. Reachability only — detail needs a session.
+    .get("/api/health", async () => {
+      let gowaConnected: boolean | null = null;
+      try {
+        const s = await gowa.status(3000);
+        gowaConnected = s.isLoggedIn;
+      } catch {
+        gowaConnected = null;
+      }
+      return {
+        status: "ok",
+        version: "0.1.0",
+        schema_version: schemaVersion(db),
+        gowa: { connected: gowaConnected },
+      };
+    })
+
+    // ---- public: auth status / setup / login / logout -------------------
+    .get("/api/auth/status", ({ cookie }) => {
+      const token = parseSessionCookie(cookieValue(cookie, SESSION_COOKIE), config.sessionSecret);
+      const authenticated = token !== null && getSession(db, token) !== null;
+      return { setup_required: !isAdminSetup(db), authenticated };
+    })
+
+    .post(
+      "/api/auth/setup",
+      async ({ body, cookie }) => {
+        if (isAdminSetup(db)) {
+          return Response.json(
+            { error: "already_setup", message: "An admin password is already set. Use change-password while logged in." },
+            { status: 409 },
+          );
+        }
+        await setAdminPassword(db, body.password);
+        const token = createSession(db, config, null);
+        cookie[SESSION_COOKIE]?.set({
+          value: makeSessionCookieValue(token, config.sessionSecret),
+          httpOnly: true,
+          sameSite: "lax",
+          path: "/",
+          maxAge: config.sessionTtlSeconds,
+          secure: config.env === "production",
+        });
+        opsLog(db, "auth_setup_completed", { detail: "first admin password set" });
+        return { ok: true, message: "Admin password set. You are now logged in." };
+      },
+      { body: t.Object({ password: t.String({ minLength: 8 }) }) },
+    )
+
+    .post(
+      "/api/auth/login",
+      async ({ body, cookie, request, server }) => {
+        const ip = clientIp({ request, server });
+        if (isLoginLockedOut(db, ip)) {
+          return Response.json(
+            {
+              error: "locked_out",
+              message: `Too many failed logins. Try again in ${Math.ceil(LOGIN_WINDOW_MS / 60000)} minutes.`,
+              retry_after_seconds: Math.ceil(LOGIN_WINDOW_MS / 1000),
+            },
+            { status: 429 },
+          );
+        }
+        if (!isAdminSetup(db)) {
+          return Response.json(
+            { error: "setup_required", message: "No admin password is set yet. Use /api/auth/setup first." },
+            { status: 409 },
+          );
+        }
+        const ok = await verifyAdminPassword(db, body.password);
+        const failures = recordLoginAttempt(db, ip, ok);
+        if (!ok) {
+          return Response.json(
+            {
+              error: "invalid_password",
+              message: "Wrong password.",
+              attempts_remaining: Math.max(0, MAX_LOGIN_FAILURES - failures),
+            },
+            { status: 401 },
+          );
+        }
+        const token = createSession(db, config, ip);
+        cookie[SESSION_COOKIE]?.set({
+          value: makeSessionCookieValue(token, config.sessionSecret),
+          httpOnly: true,
+          sameSite: "lax",
+          path: "/",
+          maxAge: config.sessionTtlSeconds,
+          secure: config.env === "production",
+        });
+        return { ok: true };
+      },
+      { body: t.Object({ password: t.String() }) },
+    )
+
+    .post("/api/auth/logout", ({ cookie }) => {
+      const token = parseSessionCookie(cookieValue(cookie, SESSION_COOKIE), config.sessionSecret);
+      if (token) deleteSession(db, token);
+      cookie[SESSION_COOKIE]?.remove();
+      return { ok: true };
+    })
+
+    // ---- authed routes ---------------------------------------------------
+    .guard(
+      {
+        beforeHandle: (ctx) => {
+          const session = currentSession(ctx as unknown as Ctx, config, db);
+          if (!session) return unauthenticatedResponse();
+        },
+      },
+      (guarded) =>
+        guarded
+          .post(
+            "/api/auth/change-password",
+            async ({ body, cookie }) => {
+              const token = parseSessionCookie(cookieValue(cookie, SESSION_COOKIE), config.sessionSecret);
+              if (!token) return Response.json({ error: "unauthorized" }, { status: 401 });
+              const ok = await verifyAdminPassword(db, body.current_password);
+              if (!ok) {
+                return Response.json({ error: "invalid_password", message: "Current password is wrong." }, { status: 401 });
+              }
+              await setAdminPassword(db, body.new_password);
+              // Invalidate every other session; keep this one.
+              const session = getSession(db, token);
+              db.query("DELETE FROM sessions WHERE id != ?").run(session?.id ?? "");
+              opsLog(db, "auth_password_changed", {});
+              return { ok: true };
+            },
+            {
+              body: t.Object({
+                current_password: t.String(),
+                new_password: t.String({ minLength: 8 }),
+              }),
+            },
+          )
+
+          .get("/api/chats", () => {
+            const rows = db
+              .query(
+                `SELECT c.jid, c.name, c.is_group, c.last_message_time, c.earliest_message_time,
+                        c.backfill_done, s.status AS sync_status, s.updated_at AS sync_updated_at,
+                        (SELECT COUNT(*) FROM messages m WHERE m.chat_jid = c.jid) AS message_count
+                 FROM chats c LEFT JOIN sync_state s ON s.chat_jid = c.jid
+                 ORDER BY c.is_group DESC, c.last_message_time DESC`,
+              )
+              .all() as Record<string, unknown>[];
+            return {
+              chats: rows.map((r) => ({
+                jid: r.jid,
+                name: r.name,
+                is_group: r.is_group === 1,
+                message_count: r.message_count,
+                last_message_time: r.last_message_time,
+                earliest_message_time: r.earliest_message_time,
+                backfill_done: r.backfill_done === 1,
+                sync_status: r.sync_status,
+                sync_updated_at: r.sync_updated_at,
+                inclusion: inclusionFor(db, { jid: String(r.jid), is_group: Number(r.is_group) }),
+              })),
+            };
+          })
+
+          .get("/api/chats/:jid", ({ params }) => {
+            const chat = db.query("SELECT * FROM chats WHERE jid = ?").get(params.jid) as Record<string, unknown> | null;
+            if (!chat) return Response.json({ error: "not_found", message: "Unknown chat." }, { status: 404 });
+            const participants = db
+              .query("SELECT sender_jid, sender_name FROM participants WHERE chat_jid = ? ORDER BY sender_name")
+              .all(params.jid) as { sender_jid: string; sender_name: string | null }[];
+            const sync = db.query("SELECT * FROM sync_state WHERE chat_jid = ?").get(params.jid) as Record<
+              string,
+              unknown
+            > | null;
+            const months = (db.query("SELECT timestamp FROM messages WHERE chat_jid = ?").all(params.jid) as {
+              timestamp: string;
+            }[]).reduce<Record<string, number>>((acc, m) => {
+              const month = jakartaMonth(m.timestamp);
+              acc[month] = (acc[month] ?? 0) + 1;
+              return acc;
+            }, {});
+            return {
+              jid: chat.jid,
+              name: chat.name,
+              is_group: chat.is_group === 1,
+              message_count: Object.values(months).reduce((a, b) => a + b, 0),
+              last_message_time: chat.last_message_time,
+              earliest_message_time: chat.earliest_message_time,
+              backfill_done: chat.backfill_done === 1,
+              inclusion: inclusionFor(db, { jid: String(chat.jid), is_group: Number(chat.is_group) }),
+              participants,
+              sync_state: sync,
+              months: Object.entries(months)
+                .map(([period, count]) => ({ period, message_count: count }))
+                .sort((a, b) => a.period.localeCompare(b.period)),
+            };
+          })
+
+          .get("/api/chats/:jid/messages", ({ params, query }) => {
+            const chat = db.query("SELECT jid FROM chats WHERE jid = ?").get(params.jid);
+            if (!chat) return Response.json({ error: "not_found", message: "Unknown chat." }, { status: 404 });
+            const limit = Math.min(Math.max(Number(query.limit ?? 50) || 50, 1), 200);
+            const where: string[] = ["chat_jid = ?"];
+            const args: (string | number)[] = [params.jid];
+            if (query.sender) {
+              where.push("(sender_jid = ? OR sender_name LIKE ?)");
+              args.push(query.sender, `%${query.sender}%`);
+            }
+            if (query.q) {
+              where.push("content LIKE ?");
+              args.push(`%${query.q}%`);
+            }
+            if (query.view === "media") where.push("media_type != ''");
+            if (query.view === "cited") where.push("id IN (SELECT message_id FROM digest_citations)");
+            if (query.view === "starred") where.push("id IN (SELECT message_id FROM starred_messages)");
+            const total = (
+              db.query(`SELECT COUNT(*) AS c FROM messages WHERE ${where.join(" AND ")}`).get(...args) as { c: number }
+            ).c;
+            // Timeline order is oldest-first. Without a cursor we
+            // return the most recent page (the tail of the timeline);
+            // `before` pages backwards, `after` pages forwards.
+            let rows: Record<string, unknown>[];
+            const cursor = query.cursor ? decodeCursor(query.cursor) : null;
+            if (cursor && query.direction === "after") {
+              rows = db
+                .query(
+                  `SELECT * FROM messages WHERE ${where.join(" AND ")} AND (timestamp > ? OR (timestamp = ? AND id > ?)) ORDER BY timestamp ASC, id ASC LIMIT ?`,
+                )
+                .all(...args, cursor.timestamp, cursor.timestamp, cursor.id, limit) as Record<string, unknown>[];
+            } else if (cursor) {
+              const desc = db
+                .query(
+                  `SELECT * FROM messages WHERE ${where.join(" AND ")} AND (timestamp < ? OR (timestamp = ? AND id < ?)) ORDER BY timestamp DESC, id DESC LIMIT ?`,
+                )
+                .all(...args, cursor.timestamp, cursor.timestamp, cursor.id, limit) as Record<string, unknown>[];
+              rows = desc.reverse();
+            } else {
+              const offset = Math.max(0, total - limit);
+              rows = db
+                .query(
+                  `SELECT * FROM messages WHERE ${where.join(" AND ")} ORDER BY timestamp ASC, id ASC LIMIT ? OFFSET ?`,
+                )
+                .all(...args, limit, offset) as Record<string, unknown>[];
+            }
+            const first = rows[0];
+            const last = rows[rows.length - 1];
+            const hasAfter =
+              last !== undefined &&
+              (
+                db
+                  .query(
+                    `SELECT COUNT(*) AS c FROM messages WHERE ${where.join(" AND ")} AND (timestamp > ? OR (timestamp = ? AND id > ?))`,
+                  )
+                  .get(...args, String(last.timestamp), String(last.timestamp), String(last.id)) as { c: number }
+              ).c > 0;
+            const hasBefore =
+              first !== undefined &&
+              (
+                db
+                  .query(
+                    `SELECT COUNT(*) AS c FROM messages WHERE ${where.join(" AND ")} AND (timestamp < ? OR (timestamp = ? AND id < ?))`,
+                  )
+                  .get(...args, String(first.timestamp), String(first.timestamp), String(first.id)) as { c: number }
+              ).c > 0;
+            return {
+              chat_jid: params.jid,
+              total,
+              messages: rows,
+              next_cursor: hasAfter && last ? encodeCursor(String(last.timestamp), String(last.id)) : null,
+              prev_cursor: hasBefore && first ? encodeCursor(String(first.timestamp), String(first.id)) : null,
+            };
+          })
+
+          .get("/api/search", ({ query }) => {
+            const q = (query.q ?? "").trim();
+            if (!q) return { query: q, messages: [], sections: [], total: 0 };
+            // FTS5: each term quoted (prevents syntax errors from user
+            // input like quotes or operators); terms are ANDed.
+            const terms = q
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((term) => `"${term.replace(/"/g, '""')}"`);
+            const match = terms.join(" AND ");
+            const filters: string[] = [];
+            const args: string[] = [match];
+            if (query.chat) {
+              filters.push("m.chat_jid = ?");
+              args.push(query.chat);
+            }
+            if (query.type === "media") filters.push("m.media_type != ''");
+            const where = filters.length > 0 ? `AND ${filters.join(" AND ")}` : "";
+            let messages: unknown[] = [];
+            try {
+              messages = db
+                .query(
+                  `SELECT m.*, snippet(messages_fts, 0, '<mark>', '</mark>', '…', 24) AS snippet,
+                          bm25(messages_fts) AS rank
+                   FROM messages_fts
+                   JOIN messages m ON m.rowid = messages_fts.rowid
+                   WHERE messages_fts MATCH ? ${where}
+                   ORDER BY rank LIMIT 50`,
+                )
+                .all(...args);
+            } catch {
+              // FTS5 syntax edge cases fall back to a LIKE search.
+              const like = `%${q}%`;
+              messages = db
+                .query(
+                  `SELECT *, NULL AS snippet, 0 AS rank FROM messages
+                   WHERE (content LIKE ? OR sender_name LIKE ?) ${query.chat ? "AND chat_jid = ?" : ""}
+                   ORDER BY timestamp DESC LIMIT 50`,
+                )
+                .all(like, like, ...(query.chat ? [query.chat] : []));
+            }
+            const sections = db
+              .query(
+                `SELECT ds.*, dw.chat_jid, dw.period_start FROM digest_sections ds
+                 JOIN digest_windows dw ON dw.id = ds.window_id
+                 WHERE ds.body_md LIKE ? OR ds.heading LIKE ? LIMIT 20`,
+              )
+              .all(`%${q}%`, `%${q}%`);
+            return { query: q, messages, sections, total: (messages as unknown[]).length };
+          })
+
+          .get("/api/digests", () => {
+            const windows = db
+              .query(
+                `SELECT dw.*, (SELECT COUNT(*) FROM digest_sections ds WHERE ds.window_id = dw.id) AS section_count
+                 FROM digest_windows dw ORDER BY dw.period_start DESC`,
+              )
+              .all() as Record<string, unknown>[];
+            // Months present in the message store, with their digest
+            // state. A month with no stored window is labelled
+            // explicitly as not-yet-generated — never implied built.
+            const months = (db.query("SELECT chat_jid, timestamp FROM messages").all() as {
+              chat_jid: string;
+              timestamp: string;
+            }[]).reduce<Record<string, { chat_jid: string; period: string; message_count: number }>>((acc, m) => {
+              const period = jakartaMonth(m.timestamp);
+              const key = `${m.chat_jid}|${period}`;
+              if (!acc[key]) acc[key] = { chat_jid: m.chat_jid, period, message_count: 0 };
+              acc[key]!.message_count += 1;
+              return acc;
+            }, {});
+            const monthList = Object.values(months)
+              .sort((a, b) => b.period.localeCompare(a.period))
+              .map((m) => {
+                const w = windows.find(
+                  (win) =>
+                    win.chat_jid === m.chat_jid &&
+                    String(win.period_start).startsWith(m.period),
+                );
+                return {
+                  ...m,
+                  digest_status: w ? String(w.status) : "not-yet-generated",
+                  digest_ui_label: w ? (w.status === "closed" ? "Sealed" : "Open") : "Not yet generated",
+                  window_id: w ? w.id : null,
+                };
+              });
+            return {
+              windows: windows.map((w) => ({
+                ...w,
+                ui_label: w.status === "closed" ? "Sealed" : w.status === "open" ? "Open" : String(w.status),
+              })),
+              months: monthList,
+              // No AI generation happens here: digests are read-only
+              // until a model/provider is decided (design §9.4).
+              generation: "not_configured",
+            };
+          })
+
+          .get("/api/jobs", () => {
+            const jobs = db
+              .query("SELECT * FROM digest_jobs ORDER BY created_at DESC, started_at DESC LIMIT 100")
+              .all();
+            const sync = db.query("SELECT * FROM sync_state ORDER BY chat_jid").all();
+            const leases = db.query("SELECT * FROM worker_leases").all();
+            const recentOps = db
+              .query("SELECT * FROM ops_log ORDER BY at DESC LIMIT 50")
+              .all();
+            return { jobs, sync_state: sync, leases, recent_ops: recentOps };
+          })
+
+          .post("/api/sync/run", async () => {
+            const result = await runSync(db, config);
+            if (!result.ok && (result.error === "source_unavailable" || result.error === "source_disconnected")) {
+              return Response.json(
+                {
+                  error: "source_unavailable",
+                  message:
+                    "GOWA is unreachable or the WhatsApp session is disconnected. No messages were fetched; the job is paused at its last checkpoint. Reconnect GOWA (manual QR re-scan on the gateway, outside this app) and run sync again.",
+                  ...result,
+                },
+                { status: 503 },
+              );
+            }
+            return result;
+          })
+
+          .post(
+            "/api/backup",
+            ({ body }) => {
+              const result = runBackup(db, config, body?.reason ?? "manual");
+              return {
+                ok: true,
+                ...result,
+                note: "Database only. Media files are not inside the .db — restore the matching data/media/ copy alongside it (see README).",
+              };
+            },
+            { body: t.Optional(t.Object({ reason: t.Optional(t.String()) })) },
+          )
+
+          // ---- settings: single store (migration 0007) ----------------
+          // Workspace settings live only in history.db (app_settings).
+          // The frontend's old localStorage copy is retired.
+          .get("/api/settings", () => ({ settings: getSettings(db) }))
+
+          .put(
+            "/api/settings",
+            ({ body }) => {
+              const { settings, ignored } = putSettings(db, (body ?? {}) as Record<string, unknown>);
+              opsLog(db, "settings_updated", { detail: JSON.stringify({ ignored }) });
+              return { settings, ignored };
+            },
+            { body: t.Optional(t.Record(t.String(), t.Any())) },
+          )
+
+          // ---- exports: server-side, masked, from history.db only -----
+          .get("/api/export/chat/:jid", ({ params, query }) => {
+            const chat = db.query("SELECT jid, name FROM chats WHERE jid = ?").get(params.jid) as {
+              jid: string;
+              name: string;
+            } | null;
+            if (!chat) return Response.json({ error: "not_found", message: "Unknown chat." }, { status: 404 });
+            const format = query.format === "md" ? "md" : "json";
+            const messages = fetchChatMessages(db, params.jid);
+            const scope = { type: "chat" as const, chat_jid_hash: sha256Hex(chat.jid), chat_name: chat.name };
+            opsLog(db, "export_chat", {
+              chatJid: chat.jid,
+              detail: JSON.stringify({ format, message_count: messages.length }),
+            });
+            if (format === "md") {
+              return new Response(buildMarkdownExport(scope, messages), {
+                headers: {
+                  "content-type": "text/markdown; charset=utf-8",
+                  "content-disposition": `attachment; filename="chat-${encodeURIComponent(chat.name.replace(/\s+/g, "-"))}.md"`,
+                },
+              });
+            }
+            return Response.json(buildJsonExport(scope, messages), {
+              headers: {
+                "content-disposition": `attachment; filename="chat-${encodeURIComponent(chat.name.replace(/\s+/g, "-"))}.json"`,
+              },
+            });
+          })
+
+          .get("/api/export/month/:yyyymm", ({ params, query }) => {
+            const month = parseMonthParam(params.yyyymm);
+            if (!month) {
+              return Response.json(
+                { error: "validation_error", message: "Month must be yyyymm, e.g. 202611 for November 2026." },
+                { status: 400 },
+              );
+            }
+            const format = query.format === "md" ? "md" : "json";
+            const messages = fetchMonthMessages(db, month);
+            const scope = { type: "month" as const, month };
+            opsLog(db, "export_month", { detail: JSON.stringify({ format, month, message_count: messages.length }) });
+            if (format === "md") {
+              return new Response(buildMarkdownExport(scope, messages), {
+                headers: {
+                  "content-type": "text/markdown; charset=utf-8",
+                  "content-disposition": `attachment; filename="month-${month}.md"`,
+                },
+              });
+            }
+            return Response.json(buildJsonExport(scope, messages), {
+              headers: { "content-disposition": `attachment; filename="month-${month}.json"` },
+            });
+          })
+
+          .get("/api/export/backup", async () => {
+            // Fresh VACUUM INTO copy — never the live file, never a raw
+            // WAL copy. The copy is also kept in BACKUP_DIR as a dated
+            // backup (same runBackup as POST /api/backup).
+            const result = runBackup(db, config, "manual-download");
+            const bytes = await Bun.file(result.path).arrayBuffer();
+            opsLog(db, "export_backup_downloaded", { detail: JSON.stringify({ file: result.filename }) });
+            return new Response(bytes, {
+              headers: {
+                "content-type": "application/octet-stream",
+                "content-disposition": `attachment; filename="${result.filename}"`,
+                "content-length": String(bytes.byteLength),
+              },
+            });
+          })
+
+          .get("/api/schema", () => {
+            const tables = (
+              db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as {
+                name: string;
+              }[]
+            ).map((tRow) => {
+              const columns = db.query(`PRAGMA table_info(${tRow.name})`).all() as {
+                name: string;
+                type: string;
+                pk: number;
+              }[];
+              let rows = 0;
+              try {
+                rows = (db.query(`SELECT COUNT(*) AS c FROM "${tRow.name}"`).get() as { c: number }).c;
+              } catch {
+                rows = -1; // virtual table (FTS5) — count via the content table instead
+              }
+              return {
+                name: tRow.name,
+                columns: columns.map((c) => ({ name: c.name, type: c.type, pk: c.pk === 1 })),
+                rows,
+              };
+            });
+            return { schema_version: schemaVersion(db), tables };
+          })
+
+          .post(
+            "/api/messages/:id/star",
+            ({ params, body }) => {
+              const exists = db.query("SELECT id FROM messages WHERE id = ?").get(params.id);
+              if (!exists) return Response.json({ error: "not_found", message: "Unknown message." }, { status: 404 });
+              if (body.starred) {
+                db.query("INSERT OR IGNORE INTO starred_messages (message_id, starred_at) VALUES (?, ?)").run(
+                  params.id,
+                  nowIso(),
+                );
+              } else {
+                db.query("DELETE FROM starred_messages WHERE message_id = ?").run(params.id);
+              }
+              return { ok: true, message_id: params.id, starred: body.starred };
+            },
+            { body: t.Object({ starred: t.Boolean() }) },
+          ),
+    )
+
+    // ---- static frontend (prod) -------------------------------------------
+    .get("/*", ({ params }) => {
+      const rel = (params["*"] ?? "").replace(/^\/+/, "");
+      if (rel === "api" || rel.startsWith("api/")) {
+        return Response.json({ error: "not_found", message: "Unknown API route." }, { status: 404 });
+      }
+      if (!existsSync(config.frontendDir) || !existsSync(join(config.frontendDir, "index.html"))) {
+        return new Response(
+          "WhatsApp Digest backend is running, but the frontend has not been built yet.\n" +
+            "Run `npm run build` in the repo root, then restart this server.\n" +
+            "API is available under /api/* (login required except /api/health).\n",
+          { status: 503, headers: { "content-type": "text/plain; charset=utf-8" } },
+        );
+      }
+      // Serve a real file from dist/; SPA fallback to index.html.
+      const candidate = join(config.frontendDir, rel);
+      const safe = candidate.startsWith(config.frontendDir) ? candidate : join(config.frontendDir, "index.html");
+      if (rel !== "" && existsSync(safe) && statSync(safe).isFile()) {
+        return new Response(Bun.file(safe));
+      }
+      return new Response(Bun.file(join(config.frontendDir, "index.html")));
+    });
+
+  return app;
+}

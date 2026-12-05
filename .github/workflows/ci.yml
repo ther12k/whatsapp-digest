@@ -1,0 +1,164 @@
+# WhatsApp Digest — CI
+#
+# Runs on every push and pull request to main.
+# - Frontend (Vite + React + TS): install, typecheck, lint (if a lint
+#   script exists), production build.
+# - Backend (Bun + Elysia, server/): install, typecheck, and test.
+# - Additional smoke tests: run if a smoke entry point exists.
+#
+# No secrets are needed for CI and none are used here. When a deploy job
+# is added later, credentials must come from GitHub Actions secrets
+# referenced BY NAME ONLY, never as values in this file:
+#   GOWA_API_KEY, DIGEST_MODEL_PROVIDER, DIGEST_MODEL, DIGEST_API_KEY,
+#   APP_SESSION_SECRET
+# (GOWA_BASE_URL is a plain variable, not a secret.)
+# See README.md "Secrets — read this" and docs/RUNBOOK.md.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: Frontend (typecheck, lint, build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Guard — no secrets or real data in the checkout
+        # Fails fast if a real .env or a SQLite database was ever committed.
+        # .env.example is allowed; .env and *.db are not.
+        run: |
+          set -eu
+          if [ -f .env ]; then
+            echo "::error::.env must never be committed (see README Secrets section)"
+            exit 1
+          fi
+          if git ls-files | grep -E '\.db(-wal|-shm)?$|\.sqlite3?$' ; then
+            echo "::error::Database files must never be committed (see README Secrets section)"
+            exit 1
+          fi
+          echo "No .env or database files in the checkout."
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint (if a lint script exists)
+        run: npm run lint --if-present
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Upload built frontend
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist
+          path: dist/
+          retention-days: 7
+
+  backend:
+    name: Backend (Bun + Elysia)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install backend dependencies
+        working-directory: server
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck backend
+        working-directory: server
+        run: bunx -p typescript@5.9.3 tsc --noEmit
+
+      - name: Lint backend (if a lint script exists)
+        working-directory: server
+        run: |
+          if grep -q '"lint"' package.json 2>/dev/null; then
+            bun run lint
+          else
+            echo "No lint script in server/package.json — skipped."
+          fi
+
+      - name: Build backend (if a build script exists)
+        working-directory: server
+        run: |
+          if grep -q '"build"' package.json 2>/dev/null; then
+            bun run build
+          else
+            echo "No build script in server/package.json — skipped."
+          fi
+
+      - name: Test backend (if tests exist)
+        working-directory: server
+        run: |
+          if find . -path ./node_modules -prune -o \( -name '*.test.ts' -o -name '*.test.js' \) -print | grep -q .; then
+            bun test
+          else
+            echo "No backend tests found — skipped."
+          fi
+
+  smoke:
+    name: Smoke tests (if present)
+    runs-on: ubuntu-latest
+    needs: [frontend]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        if: hashFiles('tests/smoke/**', 'scripts/smoke*') != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Set up Bun
+        if: hashFiles('tests/smoke/**', 'scripts/smoke*') != ''
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        if: hashFiles('tests/smoke/**', 'scripts/smoke*') != ''
+        run: npm ci
+
+      - name: Run smoke tests
+        if: hashFiles('tests/smoke/**', 'scripts/smoke*') != ''
+        # Prefer an npm smoke script when one exists; otherwise run a
+        # smoke script file directly with Bun.
+        run: |
+          if grep -q '"smoke"' package.json 2>/dev/null; then
+            npm run smoke
+          elif [ -f scripts/smoke.ts ]; then
+            bun run scripts/smoke.ts
+          else
+            echo "Smoke files exist but no runnable entry point found — see docs/RUNBOOK.md."
+            exit 1
+          fi
