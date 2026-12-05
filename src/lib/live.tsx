@@ -8,18 +8,20 @@
 // Honest gaps, stated in the UI where they appear:
 // - participants: the DB `participants` table is EMPTY (0 rows). Senders shown
 //   here are derived from stored messages (sender_jid / sender_name per row).
-// - digests: `digest_windows` is EMPTY. /api/digests reports every month as
-//   not-yet-generated and generation as not_configured. The monthly readers
-//   are not generated; digest readers show an empty state.
-// - jobs: `digest_jobs` is EMPTY. /api/jobs returns no jobs until a sync or a
-//   build runs; the Sync screen shows that empty state, not demo jobs.
-// - media: the DB `media` table is EMPTY (0 rows). Media metadata (filename,
-//   type, size) lives on the message rows themselves; no file is stored.
+// - digests: `digest_windows` holds only the months an operator actually
+//   generated. /api/digests reports every other month as not-yet-generated
+//   and says what the server would call (and why it cannot) in
+//   `generation`. The reader renders stored sections only — never an
+//   invented summary.
+// - jobs: `digest_jobs` holds real sync and digest runs only.
+// - media: only files a sync or a manual fetch actually stored have a row.
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   api,
   ApiError,
   type ApiChat,
+  type ApiDigestDetail,
+  type ApiDigestProbe,
   type ApiDigests,
   type ApiJobs,
   type ApiMediaFetchAll,
@@ -33,7 +35,6 @@ import type { Chat } from '@/data/chats';
 import type { Message } from '@/data/messages';
 import type { Participant } from '@/data/participants';
 import type { LogEvent } from '@/data/logbook';
-import { CITED } from '@/data';
 import { shortHash } from './utils';
 
 // ---------------------------------------------------------------------------
@@ -127,10 +128,23 @@ type LiveValue = {
   participantMap: Map<string, Participant>;
   total: { all: number; nov: number; dec: number; text: number; media: number; participants: number };
   perDay: (month?: '2026-11' | '2026-12' | 'all') => { day: string; count: number }[];
-  cited: typeof CITED;
+  /** message_id → stored exhibits that cite it, from /api/digests. Empty
+   *  until a digest actually exists in history.db. */
+  cited: Record<string, { code: string; section: string; title: string; digest: 'nov' | 'dec'; window_id: string; period: string }[]>;
   log: LogEvent[];
   health: Health | null;
   digestsApi: ApiDigests | null;
+  /** Stored digest body for one window, loaded on demand by the reader. */
+  digestDetail: ApiDigestDetail | null;
+  digestDetailError: string | null;
+  /** Load (or reload) one window's stored sections. */
+  loadDigest: (windowId: string | null) => Promise<void>;
+  /** Start a generation run and follow it until it finishes. */
+  generateDigest: (chatJid: string, period: string) => Promise<void>;
+  /** One tiny model call per configured model (measured, nothing stored). */
+  probeModels: () => Promise<ApiDigestProbe>;
+  /** True while a digest run is going (server-side), so the UI can disable buttons. */
+  digestBusy: boolean;
   jobsApi: ApiJobs | null;
   schemaApi: ApiSchema | null;
   starred: Set<string>;
@@ -215,6 +229,9 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   const [messagesByChat, setMessagesByChat] = useState<Record<string, Message[]>>({});
   const [health, setHealth] = useState<Health | null>(null);
   const [digestsApi, setDigestsApi] = useState<ApiDigests | null>(null);
+  const [digestDetail, setDigestDetail] = useState<ApiDigestDetail | null>(null);
+  const [digestDetailError, setDigestDetailError] = useState<string | null>(null);
+  const [digestBusy, setDigestBusy] = useState(false);
   const [jobsApi, setJobsApi] = useState<ApiJobs | null>(null);
   const [schemaApi, setSchemaApi] = useState<ApiSchema | null>(null);
   const [starred, setStarred] = useState<Set<string>>(new Set());
@@ -399,6 +416,53 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  /** Load one window's stored sections. A 404 means "no digest stored";
+   *  that is reported as an error, never rendered as an empty summary. */
+  const loadDigest = useCallback(async (windowId: string | null) => {
+    if (!windowId) {
+      setDigestDetail(null);
+      setDigestDetailError(null);
+      return;
+    }
+    try {
+      const detail = await api.digest(windowId);
+      setDigestDetail(detail);
+      setDigestDetailError(null);
+    } catch (err) {
+      setDigestDetail(null);
+      setDigestDetailError(err instanceof ApiError ? err.message : 'Could not load the stored digest.');
+    }
+  }, []);
+
+  /** Start a generation run and follow it to completion. The run is on the
+   *  server (several model calls can outlast the proxy read timeout), so
+   *  this polls /api/digests exactly like the media fetch does. */
+  const generateDigest = useCallback(
+    async (chatJid: string, period: string) => {
+      setDigestBusy(true);
+      try {
+        await api.digestGenerate(chatJid, period);
+        for (let i = 0; i < 600; i++) {
+          const listed = await api.digests();
+          setDigestsApi(listed);
+          const still = listed.generation.running;
+          if (!still) {
+            const month = listed.months.find((m) => m.chat_jid === chatJid && m.period === period);
+            await loadDigest(month?.window_id ?? null);
+            await loadAll();
+            return;
+          }
+          await new Promise((r) => window.setTimeout(r, 2000));
+        }
+      } finally {
+        setDigestBusy(false);
+      }
+    },
+    [loadAll, loadDigest],
+  );
+
+  const probeModels = useCallback(async () => api.digestProbe(), []);
+
   const fetchMediaAll = useCallback(async () => {
     const res = await api.mediaFetchAll();
     // The run is on the server. Follow it here until it reports done, then
@@ -548,12 +612,32 @@ export function LiveProvider({ children }: { children: ReactNode }) {
       .sort((a, b) => (b.day + b.time).localeCompare(a.day + a.time));
   }, [jobsApi, messages]);
 
+  // Exhibit index from the store: a stored citation is the only way a
+  // message becomes an exhibit. Months map to the two reader ids so a deep
+  // link keeps working; any other month is labelled by its period.
+  const cited = useMemo<LiveValue['cited']>(() => {
+    const idx = digestsApi?.citation_index ?? {};
+    const out: LiveValue['cited'] = {};
+    for (const [gid, list] of Object.entries(idx)) {
+      out[gid] = list.map((c) => ({
+        code: c.code,
+        section: c.section,
+        title: c.title,
+        digest: c.period === '2026-11' ? ('nov' as const) : ('dec' as const),
+        window_id: c.window_id,
+        period: c.period,
+      }));
+    }
+    return out;
+  }, [digestsApi]);
+
   const value: LiveValue = {
     authState, authError, login, setup, logout, changePassword,
     ready, loadError, refresh,
     chats, chatMap, chatJidById, messages, messagesByChat, messageIndex,
-    participants, participantMap, total, perDay, cited: CITED, log,
+    participants, participantMap, total, perDay, cited, log,
     health, digestsApi, jobsApi, schemaApi,
+    digestDetail, digestDetailError, loadDigest, generateDigest, probeModels, digestBusy,
     starred, toggleStar, searchApi,
     media, fetchMediaAll, fetchMediaOne,
     syncing, lastSync, runSync, runBackup,

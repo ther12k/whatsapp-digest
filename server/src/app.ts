@@ -8,6 +8,9 @@
 //            GET  /api/chats, /api/chats/:jid, /api/chats/:jid/messages
 //            GET  /api/search
 //            GET  /api/digests
+//            POST /api/digests/generate                     (background run)
+//            POST /api/digests/probe                        (tiny model call)
+//            GET  /api/digests/:windowId                    (stored sections)
 //            GET  /api/jobs
 //            GET  /api/media, POST /api/media/fetch          (background)
 //            POST /api/media/:id/fetch                           (one file)
@@ -21,9 +24,11 @@
 //            POST /api/messages/:id/star
 //   Pages:   GET  /* — built frontend from dist/ if present, else 503.
 //
-// NO AI generation anywhere in this server: /api/digests reads stored
-// digest windows only. Digest generation is a separate, undecided
-// Gate 1 decision (design §9.4) — there is no model call here.
+// NO AI generation happens on its own: /api/digests reads stored digest
+// windows only. Generation runs only when an operator POSTs
+// /api/digests/generate for one chat+month with generation enabled in
+// Settings, and every stored digest records which model answered
+// (model_provenance). There is no scheduler here.
 //
 // Media files are stored on disk under the same data directory as the
 // database and are served ONLY behind the session guard below. There is
@@ -57,9 +62,20 @@ import {
   fetchChatMessages,
   fetchMonthMessages,
   maskChatName,
+  maskSecrets,
   parseMonthParam,
 } from "./export";
 import { getSettings, putSettings } from "./settings";
+import {
+  digestMarkdownExport,
+  digestProblem,
+  exhibitCodes,
+  generationState,
+  provenanceFor,
+  sectionsFor,
+  startDigestRun,
+} from "./digest";
+import { generationConfig, probeModels } from "./llm";
 import { GowaClient } from "./gowa";
 import {
   countPendingMedia,
@@ -535,8 +551,16 @@ export function createApp(config: AppConfig, db: Database) {
           .get("/api/digests", () => {
             const windows = db
               .query(
-                `SELECT dw.*, (SELECT COUNT(*) FROM digest_sections ds WHERE ds.window_id = dw.id) AS section_count
-                 FROM digest_windows dw ORDER BY dw.period_start DESC`,
+                `SELECT dw.*, c.name AS chat_name,
+                        (SELECT COUNT(*) FROM digest_sections ds WHERE ds.window_id = dw.id) AS section_count,
+                        (SELECT COUNT(*) FROM digest_citations dc
+                           JOIN digest_sections ds ON ds.id = dc.section_id
+                          WHERE ds.window_id = dw.id) AS citation_count,
+                        mp.provider, mp.model, mp.prompt_version, mp.generated_at
+                 FROM digest_windows dw
+                 LEFT JOIN chats c ON c.jid = dw.chat_jid
+                 LEFT JOIN model_provenance mp ON mp.window_id = dw.id
+                 ORDER BY dw.period_start DESC, dw.chat_jid`,
               )
               .all() as Record<string, unknown>[];
             // Months present in the message store, with their digest
@@ -552,6 +576,9 @@ export function createApp(config: AppConfig, db: Database) {
               acc[key]!.message_count += 1;
               return acc;
             }, {});
+            const chatNames = new Map(
+              (db.query("SELECT jid, name FROM chats").all() as { jid: string; name: string }[]).map((c) => [c.jid, c.name]),
+            );
             const monthList = Object.values(months)
               .sort((a, b) => b.period.localeCompare(a.period))
               .map((m) => {
@@ -560,23 +587,168 @@ export function createApp(config: AppConfig, db: Database) {
                     win.chat_jid === m.chat_jid &&
                     String(win.period_start).startsWith(m.period),
                 );
+                // A window row without a section is not a digest: report it
+                // as not generated rather than as an empty summary.
+                const hasDigest = w !== undefined && Number(w.section_count) > 0;
+                const headings = hasDigest
+                  ? (db
+                      .query("SELECT heading FROM digest_sections WHERE window_id = ? ORDER BY position")
+                      .all(String(w!.id)) as { heading: string }[]).map((s) => s.heading)
+                  : [];
                 return {
                   ...m,
-                  digest_status: w ? String(w.status) : "not-yet-generated",
-                  digest_ui_label: w ? (w.status === "closed" ? "Sealed" : "Open") : "Not yet generated",
-                  window_id: w ? w.id : null,
+                  chat_name: chatNames.get(m.chat_jid) ?? null,
+                  digest_status: hasDigest ? String(w!.status) : "not-yet-generated",
+                  digest_ui_label: hasDigest
+                    ? w!.status === "closed"
+                      ? "Sealed"
+                      : "Open"
+                    : w !== undefined
+                      ? "Generation failed — nothing stored"
+                      : "Not yet generated",
+                  window_id: hasDigest ? w!.id : null,
+                  sections: hasDigest ? Number(w!.section_count) : 0,
+                  citations: hasDigest ? Number(w!.citation_count) : 0,
+                  headings,
+                  model: hasDigest ? (w!.model as string | null) : null,
+                  provider: hasDigest ? (w!.provider as string | null) : null,
+                  generated_at: hasDigest ? (w!.generated_at as string | null) : null,
+                  // Why a generate attempt would be refused right now —
+                  // computed per month so the UI never offers a button
+                  // that can only fail.
+                  can_generate: digestProblem(db, m.chat_jid, m.period) === null,
+                  blocked_reason: digestProblem(db, m.chat_jid, m.period),
                 };
               });
+            const gen = generationState(db);
+            // message_id → the exhibit codes and sections that cite it, across
+            // every stored window. Derived from stored rows only; a message
+            // with no citation simply does not appear.
+            const citationIndex: Record<string, { code: string; section: string; title: string; window_id: string; period: string }[]> = {};
+            const windowCodes = new Map<string, Map<string, string>>();
+            for (const w of windows) {
+              const period = String(w.period_start);
+              const chatJid = String(w.chat_jid);
+              const key = `${chatJid}|${period}`;
+              let codes = windowCodes.get(key);
+              if (!codes) {
+                codes = exhibitCodes(db, chatJid, period);
+                windowCodes.set(key, codes);
+              }
+              const cites = db
+                .query(
+                  `SELECT dc.message_id, ds.heading, ds.position FROM digest_citations dc
+                   JOIN digest_sections ds ON ds.id = dc.section_id
+                   WHERE ds.window_id = ? ORDER BY ds.position`,
+                )
+                .all(String(w.id)) as { message_id: string; heading: string; position: number }[];
+              for (const c of cites) {
+                (citationIndex[c.message_id] ||= []).push({
+                  code: codes.get(c.message_id) ?? "E-?",
+                  section: String(c.position),
+                  title: c.heading,
+                  window_id: String(w.id),
+                  period,
+                });
+              }
+            }
             return {
               windows: windows.map((w) => ({
                 ...w,
                 ui_label: w.status === "closed" ? "Sealed" : w.status === "open" ? "Open" : String(w.status),
               })),
               months: monthList,
-              // No AI generation happens here: digests are read-only
-              // until a model/provider is decided (design §9.4).
-              generation: "not_configured",
+              citation_index: citationIndex,
+              // A stored digest is derived data; this object says what the
+              // server is configured to call and what answered last, never
+              // that a digest exists when none does.
+              generation: gen,
+              generation_state: gen.problem === null ? "configured" : "not_configured",
             };
+          })
+
+          .post(
+            "/api/digests/generate",
+            ({ body }) => {
+              const chatJid = body.chat_jid;
+              const period = body.period;
+              // One run at a time in this process. A month can need several
+              // model calls, each up to 3 minutes — longer than the
+              // reverse-proxy read timeout — so this returns at once and
+              // the UI polls /api/digests.
+              const started = startDigestRun(db, config, chatJid, period);
+              if (started.running && !started.started) {
+                return Response.json(
+                  { error: "already_running", message: "A digest run is already in progress.", ...started },
+                  { status: 409 },
+                );
+              }
+              if (!started.started) {
+                return Response.json(
+                  { error: "not_startable", message: started.problem ?? "This digest cannot be generated.", ...started },
+                  { status: 409 },
+                );
+              }
+              opsLog(db, "digest_requested", { chatJid, detail: JSON.stringify({ period }) });
+              return { ok: true, chat_jid: chatJid, period, ...started };
+            },
+            {
+              body: t.Object({
+                chat_jid: t.String({ minLength: 1 }),
+                period: t.String({ pattern: "^\\d{4}-(0[1-9]|1[0-2])$" }),
+              }),
+            },
+          )
+
+          .post("/api/digests/probe", async () => {
+            // Smallest possible paid test: one tiny call per configured
+            // model, nothing stored. Refused while generation is off so a
+            // stray call cannot spend money.
+            const cfg = generationConfig(db);
+            if (cfg.problem) {
+              return Response.json({ error: "not_configured", message: cfg.problem }, { status: 409 });
+            }
+            const probed = await probeModels(cfg);
+            opsLog(db, "digest_probe", { detail: JSON.stringify({ candidates: probed.candidates.map((c) => ({ model: c.model, ok: c.ok })) }) });
+            return probed;
+          })
+
+          .get("/api/digests/:windowId", ({ params, query }) => {
+            // The stored digest body: sections in order, each citation
+            // resolved to a real stored message id and exhibit code.
+            const win = db
+              .query(
+                `SELECT dw.*, c.name AS chat_name FROM digest_windows dw
+                 LEFT JOIN chats c ON c.jid = dw.chat_jid WHERE dw.id = ?`,
+              )
+              .get(params.windowId) as (Record<string, unknown> & { id: string; chat_jid: string }) | null;
+            if (!win) return Response.json({ error: "not_found", message: "Unknown digest window." }, { status: 404 });
+            const sections = sectionsFor(db, win.id);
+            if (sections.length === 0) {
+              return Response.json({ error: "not_generated", message: "This window has no stored sections." }, { status: 404 });
+            }
+            if (query.format === "md") {
+              // Server-built Markdown: it can only print what the store
+              // holds, and the message bodies go through the same masking
+              // as every other export.
+              const exported = digestMarkdownExport(db, win.id, {
+                includeBodies: query.bodies === "1",
+                mask: maskSecrets,
+              });
+              if (!exported) {
+                return Response.json({ error: "not_generated", message: "This window has no stored sections." }, { status: 404 });
+              }
+              opsLog(db, "export_digest", {
+                detail: JSON.stringify({ window: win.id, include_bodies: query.bodies === "1" }),
+              });
+              return new Response(exported.markdown, {
+                headers: {
+                  "content-type": "text/markdown; charset=utf-8",
+                  "content-disposition": contentDisposition("attachment", exported.filename),
+                },
+              });
+            }
+            return { window: win, sections, provenance: provenanceFor(db, win.id) };
           })
 
           // ---- media: stored files, served only behind this guard ----

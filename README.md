@@ -135,7 +135,10 @@ All routes except `/api/health` and `/api/auth/*` require a session.
 | `GET /api/chats/:jid` | Chat detail, participants, months |
 | `GET /api/chats/:jid/messages?limit=&cursor=&direction=&sender=&q=&view=` | Timeline, cursor-paginated; `view` = `all` \| `media` \| `cited` \| `starred` |
 | `GET /api/search?q=&type=&chat=` | FTS5 search across messages (+ digest sections) |
-| `GET /api/digests` | Stored digest windows only — **no AI generation** |
+| `GET /api/digests` | Stored digest windows + what generation would call, and why it cannot (`generation`) |
+| `POST /api/digests/generate` | Start a digest run for one chat+month (background; poll `/api/digests`) |
+| `POST /api/digests/probe` | One tiny call per configured model — measures which answer, stores nothing |
+| `GET /api/digests/:windowId` | Stored sections + citations + provenance; `?format=md` exports masked Markdown |
 | `GET /api/jobs` | Real `digest_jobs` + `sync_state` + leases + recent `ops_log` |
 | `POST /api/sync/run` | Manual incremental sync (see below) |
 | `POST /api/backup` | Dated database backup (see below) |
@@ -248,16 +251,15 @@ to be committed.
   intentionally not listed here — set them in GitHub, never in a file):
   - `GOWA_BASE_URL` — GOWA gateway URL (not a secret value, set as a variable)
   - `GOWA_API_KEY` — GOWA API key, if/when the gateway requires one
-  - `DIGEST_MODEL_PROVIDER` — digest model provider name
-  - `DIGEST_MODEL` — digest model name
-  - `DIGEST_API_KEY` — digest model provider API key
+  - `DIGEST_API_KEY` — API key for the configured digest endpoint
+    (the model ids and base URL are *settings*, not secrets)
   - `APP_SESSION_SECRET` — session secret for real server-side login
     (required before any public deployment with real auth)
 
 ## Status
 
 **Deployment status recorded on 2026-12-05:** backend v0.1.0 on ther12k
-(`wac.service`, port 3002, schema v8), verified live by `curl` and a real
+(`wac.service`, port 3002, schema v9), verified live by `curl` and a real
 login. Single store: `history.db` holds messages, media metadata, digests,
 jobs, and settings, with media files on disk next to it under
 `server/data/media/` (never inside the `.db`). Server-side masked exports
@@ -290,10 +292,18 @@ backup/download; a daily cron still needs operator approval.**
   via `DB_PATH` — a copy of the live gowa-history store, never opened in
   place) — **Turso / libSQL-ready later, NOT PGlite.** Same schema,
   driver change only, when that move happens.
-- **Digest AI generation is not implemented, by decision.** Model/provider,
-  cost, token budget, and chunk size are still TBD — no AI call exists,
-  no money is spent, and `/api/digests` reports
-  `generation: "not_configured"` with every month "Not yet generated".
+- **Digest generation** runs only when an operator asks for one month, and
+  only with Settings → Digest policy → "Generation enabled". The model set
+  (orchestrator, submodel, fallbacks) and the API base URL are settings —
+  changeable without a redeploy; the API key is a server environment
+  variable (`DIGEST_API_KEY` or `OPENAI_API_KEY`), never stored in the
+  database or sent to the browser. Every stored digest records the model
+  that actually answered (`model_provenance`), its prompt version, input
+  message count, and the provider's own token usage. Refusals are explicit:
+  generation off, no key, no messages, input over the 60 000-character cap,
+  or a closed month. A month with no stored window stays
+  `not-yet-generated`; a run that fails stores nothing. There is no
+  scheduler — a run happens when someone starts it.
 - **Export masking:** JIDs are SHA-256 hashes; a `sender_name` that is a
   bare phone number is hashed too and flagged `sender_name_masked: true`.
   Passcodes and tokens are `[REDACTED]`. Masking is not exhaustive —

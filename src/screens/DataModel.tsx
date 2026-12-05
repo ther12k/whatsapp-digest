@@ -6,8 +6,9 @@ import { useUI } from '@/lib/ui';
 import { PageHeader } from '@/components/layout/Topbar';
 import { Badge, Button, Card, CardLabel, Highlight, Input, Segmented } from '@/components/ui/primitives';
 import { Dialog, Drawer, Note } from '@/components/ui/overlay';
-import { DIGESTS, LAYERS, PIPELINE, TABLE_COUNT, schemaSql, type Layer, type TableDef } from '@/data';
+import { LAYERS, PIPELINE, TABLE_COUNT, schemaSql, type Layer, type TableDef } from '@/data';
 import { useLive } from '@/lib/live';
+import type { ApiDigests } from '@/lib/api';
 import { shortHash } from '@/lib/utils';
 
 const TAG: Record<string, 'soft' | 'ok' | 'outline'> = { live: 'ok', new: 'soft', control: 'outline' };
@@ -440,7 +441,8 @@ function buildSampleRows(
     participants: { id: string; jid?: string; name: string; initials: string; nov?: number; dec?: number }[];
     messages: { gid: string; day: string; time: string; kind: string; hash: string; body: string | null; filename: string; mediaType: string; fileLength: number; senderName: string; month: string; chunk: number }[];
     jobsApi: { jobs: Record<string, unknown>[]; sync_state: Record<string, unknown>[]; leases: Record<string, unknown>[]; recent_ops: Record<string, unknown>[] } | null;
-    digestsApi: { months: { period: string; message_count: number; digest_status: string }[] } | null;
+    digestsApi: ApiDigests | null;
+    cited: Record<string, { code: string; section: string; title: string; period: string; window_id: string }[]>;
     log: { day: string; time: string; kind: string; title: string; detail: string }[];
   },
   _decVersion: string,
@@ -512,19 +514,38 @@ function buildSampleRows(
                 `${m.period}-01`,
                 'Asia/Jakarta',
                 m.digest_status,
-                'not generated',
+                m.window_id ? `v${m.sections} sections` : 'not generated',
               ]),
       };
-    case 'digest_sections':
+    case 'digest_sections': {
+      // Only stored sections. A month with no digest contributes no rows,
+      // so this table shows an empty state instead of invented sections.
+      const months = live.digestsApi?.months ?? [];
+      if (!months.some((m) => m.sections > 0)) return empty(['window_id', 'no', 'title', 'citations']);
       return {
         headers: ['window_id', 'no', 'title', 'citations'],
-        rows: DIGESTS[0].sections.map((s) => ['win_2026_11 (not stored)', s.no, s.title, String(s.citations.length)]),
+        rows: months
+          .filter((m) => m.sections > 0)
+          .flatMap((m) =>
+            (m.headings ?? []).map((h, i) => [
+              `win_${m.period.replace('-', '_')}`,
+              String(i + 1),
+              h,
+              String(m.citations),
+            ]),
+          ),
       };
-    case 'digest_citations':
-      return {
-        headers: ['code', 'window', 'section', 'message_id'],
-        rows: DIGESTS[0].sections.flatMap((s) => s.citations.map((c) => [c.code, 'Nov 2026 (not stored)', s.no, c.gid])).slice(0, 7),
-      };
+    }
+    case 'digest_citations': {
+      // One row per (section, message) the store actually holds.
+      const index = live.cited;
+      const rows = Object.entries(index).flatMap(([gid, list]) =>
+        list.map((c) => [c.code, c.period, c.section, gid]),
+      );
+      return rows.length === 0
+        ? empty(['code', 'window', 'section', 'message_id'])
+        : { headers: ['code', 'window', 'section', 'message_id'], rows: rows.slice(0, 40) };
+    }
     case 'digest_jobs': {
       const jobs = (live.jobsApi?.jobs ?? []) as Record<string, unknown>[];
       return jobs.length === 0

@@ -14,6 +14,13 @@ export type Settings = {
   citationsRequired: boolean;
   gapPolicy: string;
   modelVersion: string;
+  // Digest generation. The API key is never a setting — it lives in the
+  // server environment (DIGEST_API_KEY / OPENAI_API_KEY).
+  digestGenerationEnabled: boolean;
+  digestApiBaseUrl: string;
+  digestPrimaryModel: string;
+  digestSubmodelModel: string;
+  digestFallbackModels: string;
   // Privacy & data
   hashIdentifiers: boolean;
   storeMediaBodies: boolean;
@@ -39,6 +46,11 @@ export const DEFAULT_SETTINGS: Settings = {
   citationsRequired: true,
   gapPolicy: 'document',
   modelVersion: 'v3',
+  digestGenerationEnabled: false,
+  digestApiBaseUrl: 'https://9router.halotec.my.id/v1',
+  digestPrimaryModel: 'glm/glm-5.4',
+  digestSubmodelModel: 'ccs/gpt-6-luna',
+  digestFallbackModels: 'ccs/gpt-6-luna',
   hashIdentifiers: true,
   storeMediaBodies: true,
   mediaFetchWindow: 'off-peak',
@@ -61,6 +73,15 @@ export const GAP_POLICIES = [
   { value: 'skip', label: 'Skip the gap silently' },
 ];
 export const MODELS = ['v3', 'v2'];
+/** Known 9Router ids, offered as suggestions — the fields accept any id. */
+export const MODEL_SUGGESTIONS = [
+  'glm/glm-5.4',
+  'glm/glm-5.3',
+  'glm/glm-5.3-flash',
+  'ccs/gpt-6-luna',
+  'gpt-6-luna',
+  'free-glm',
+];
 export const MEDIA_WINDOWS = [
   { value: 'off-peak', label: 'Off-peak only' },
   { value: 'always', label: 'Any time' },

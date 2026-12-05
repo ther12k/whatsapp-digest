@@ -4,7 +4,7 @@ import { navigate } from '@/lib/router';
 import { useUI } from '@/lib/ui';
 import { Badge, Button, Kbd, ParticipantAvatar } from '@/components/ui/primitives';
 import { Dialog, Drawer } from '@/components/ui/overlay';
-import { CITED, kindLabel } from '@/data';
+import { kindLabel } from '@/data';
 import { useLive } from '@/lib/live';
 import { AttachmentCard } from '@/screens/Chats';
 import { TODAY, fmtDayShort } from '@/lib/utils';
@@ -147,7 +147,7 @@ function ExhibitContent({
   const PARTICIPANT_MAP = live.participantMap;
   const m = MESSAGE_INDEX.get(gid)!;
   const p = PARTICIPANT_MAP.get(m.senderId);
-  const cited = CITED[gid] ?? [];
+  const cited = live.cited[gid] ?? [];
 
   return (
     <div className="space-y-4">
@@ -204,7 +204,7 @@ function ExhibitContent({
               >
                 <BookOpen size={11} className="text-primary" />
                 <span className="font-mono font-medium text-primary-ink">{c.code}</span>
-                <span className="text-ink-3">· {c.digest === 'nov' ? 'Nov' : 'Dec'} §{c.section} {c.title}</span>
+                <span className="text-ink-3">· {c.period} §{c.section} {c.title}</span>
               </button>
             ))}
           </div>

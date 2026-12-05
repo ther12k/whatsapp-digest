@@ -5,9 +5,10 @@ import { navigate } from '@/lib/router';
 import { useUI } from '@/lib/ui';
 import { PageHeader } from '@/components/layout/Topbar';
 import { Badge, Card, CardLabel, EmptyState, Highlight, Kbd, ParticipantAvatar, Segmented, Select } from '@/components/ui/primitives';
-import { CITED, DIGESTS, fmtBytes, kindLabel, type Message } from '@/data';
+import { fmtBytes, kindLabel, type Message } from '@/data';
 import { mediaStateLabel } from '@/components/shared/MediaFile';
 import { useLive } from '@/lib/live';
+import type { ApiDigestMonth } from '@/lib/api';
 import { fmtDay } from '@/lib/utils';
 
 type FilterTab = 'all' | 'messages' | 'media' | 'digests' | 'documents';
@@ -18,7 +19,7 @@ const SUGGESTIONS = ['meeting', 'update', 'project', 'document'];
 export function Search({ params }: { params: Record<string, string> }) {
   const { openExhibit } = useUI();
   const live = useLive();
-  const { chats: CHATS, participantMap: PARTICIPANT_MAP } = live;
+  const { chats: CHATS, participantMap: PARTICIPANT_MAP, digestsApi } = live;
   const [q, setQ] = useState(params.q ?? 'OCR');
   const [filter, setFilter] = useState<FilterTab>('all');
   const [chat, setChat] = useState('all');
@@ -60,7 +61,7 @@ export function Search({ params }: { params: Record<string, string> }) {
     // month / cited-only filters client-side — the API has no month param.
     const inScope = (m: Message) =>
       (month === 'all' || m.month === month) &&
-      (!citedOnly || !!(CITED[m.gid]?.length));
+      (!citedOnly || !!(live.cited[m.gid]?.length));
 
     const allMsgs = apiMessages
       .filter(inScope)
@@ -71,20 +72,27 @@ export function Search({ params }: { params: Record<string, string> }) {
     const mediaMsgs = allMsgs.filter((x) => x.m.kind !== 'text');
     const docMsgs = allMsgs.filter((x) => x.m.mediaType === 'document');
 
-    const sections =
-      chat !== 'all' && chat !== 'm2mpd'
-        ? []
-        : DIGESTS.filter((d) => month === 'all' || (month === '2026-11' ? d.id === 'nov' : d.id === 'dec'))
-            .flatMap((d) =>
-              d.sections.flatMap((s) => [
-                ...(s.paragraphs ?? []).map((t) => ({ d, s, t, bullet: false })),
-                ...(s.bullets ?? []).map((t) => ({ d, s, t, bullet: true })),
-              ]),
-            )
-            .filter((x) => !x.t.includes('{{') && (!citedOnly || /\[\[E-\d+\]\]/.test(x.t)) && hit(x.t.replace(/\[\[E-\d+\]\]/g, '') + ' ' + x.s.title))
-            .map((x) => ({ ...x, score: score(x.t) }))
-            .sort((a, b) => b.score - a.score)
-            .slice(0, 6);
+    // Stored digest sections come from the server response, not the bundle.
+    // A section is only shown when a digest actually exists and the query
+    // matches its heading or body; nothing is synthesised.
+    const storedSections = ((digestsApi?.months ?? []) as ApiDigestMonth[])
+      .filter((m) => m.window_id !== null && m.sections > 0)
+      .filter((m) => month === 'all' || m.period === month)
+      .flatMap((m) =>
+        (m.headings ?? []).map((heading, i) => ({
+          digestLabel: `${m.period} · ${m.chat_name ?? 'chat'}`,
+          no: String(i + 1).padStart(2, '0'),
+          title: heading,
+          window_id: m.window_id,
+          period: m.period,
+          citations: m.citations,
+        })),
+      )
+      .filter((x) => (!citedOnly || x.citations > 0) && hit(x.title))
+      .map((x) => ({ ...x, score: score(x.title) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 6);
+    const sections = storedSections;
 
     const log = citedOnly
       ? []
@@ -93,12 +101,13 @@ export function Search({ params }: { params: Record<string, string> }) {
           .slice(0, 5);
 
     return { textMsgs, mediaMsgs, docMsgs, allMsgs, sections, log };
-  }, [q, chat, month, citedOnly, live.log, apiMessages]);
+  }, [q, chat, month, citedOnly, live.log, apiMessages, live.cited, digestsApi]);
 
   const visibleMessages =
     filter === 'all' ? computed.allMsgs : filter === 'messages' ? computed.textMsgs : filter === 'media' ? computed.mediaMsgs : filter === 'documents' ? computed.docMsgs : [];
   const visibleSections = filter === 'all' || filter === 'digests' ? computed.sections : [];
   const visibleLog = filter === 'all' ? computed.log : [];
+  const storedSectionTotal = (digestsApi?.months ?? []).reduce((n, m) => n + m.sections, 0);
 
   useEffect(() => {
     setSelIdx(0);
@@ -128,10 +137,10 @@ export function Search({ params }: { params: Record<string, string> }) {
         if (e.metaKey || e.ctrlKey) {
           navigate('chats', { chat: target.m.chatId, msg: target.m.gid });
         } else {
-          openExhibit(target.m.gid, { code: CITED[target.m.gid]?.[0]?.code, variant: 'drawer' });
+          openExhibit(target.m.gid, { code: live.cited[target.m.gid]?.[0]?.code, variant: 'drawer' });
         }
       } else if (visibleSections[0]) {
-        navigate('digests', { month: visibleSections[0].d.id, sec: visibleSections[0].s.no });
+        navigate('digests', { month: visibleSections[0].period === '2026-11' ? 'nov' : 'dec', sec: visibleSections[0].no });
       }
     }
   };
@@ -249,7 +258,7 @@ export function Search({ params }: { params: Record<string, string> }) {
         <div className="mt-5 grid grid-cols-3 gap-5">
           {[
             ['messages_fts', `${live.total.text} messages with text · ${live.total.all} stored rows`, `Search the real stored message text — including the long Daily Stand Up reports — or match any of the ${live.total.all} rows by message id, sender, filename, kind, or exhibit code.`],
-            ['digest_sections', `${DIGESTS.reduce((n, d) => n + d.sections.length, 0)} sections · 2 monthly windows`, 'Cross-search stored digest sections (none generated yet).'],
+            ['digest_sections', `${storedSectionTotal} stored sections`, storedSectionTotal === 0 ? 'No digest has been generated yet, so there is nothing to cross-search here.' : 'Cross-search the sections of stored digests.'],
             ['ops_log', `${live.log.length} archive events`, 'Coverage and media facts recorded from the stored archive itself — first/last messages and media days.'],
           ].map(([tbl, sub, desc]) => (
             <Card key={tbl} className="p-5">
@@ -298,7 +307,7 @@ export function Search({ params }: { params: Record<string, string> }) {
                 <ul className="divide-y divide-line">
                   {visibleMessages.map(({ m }, idx) => {
                     const p = PARTICIPANT_MAP.get(m.senderId);
-                    const cited = CITED[m.gid] ?? [];
+                    const cited = live.cited[m.gid] ?? [];
                     const first = cited[0];
                     const isFocused = idx === activeMsgIdx;
                     return (
@@ -383,20 +392,20 @@ export function Search({ params }: { params: Record<string, string> }) {
                   {visibleSections.map((x, i) => (
                     <li
                       key={i}
-                      onClick={() => navigate('digests', { month: x.d.id, sec: x.s.no })}
+                      onClick={() => navigate('digests', { month: x.period === '2026-11' ? 'nov' : 'dec', sec: x.no })}
                       className="group flex cursor-pointer items-start gap-4 px-6 py-4 transition-colors hover:bg-card-2/60"
                     >
-                      <span className={cn('mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', x.d.id === 'nov' ? 'bg-primary-soft text-primary-ink' : 'border border-line bg-card-2 text-ink-2')}>
+                      <span className={cn('mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', x.period === '2026-11' ? 'bg-primary-soft text-primary-ink' : 'border border-line bg-card-2 text-ink-2')}>
                         <BookOpen size={16} />
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2 text-[13px]">
-                          <span className="font-semibold text-ink">{x.d.month} {x.d.year} digest</span>
-                          <Badge tone="muted">{x.s.no} {x.s.title}</Badge>
-                          <Badge tone={x.d.status === 'sealed' ? 'soft' : 'ok'}>{x.d.status}</Badge>
+                          <span className="font-semibold text-ink">{x.digestLabel}</span>
+                          <Badge tone="muted">{x.no} {x.title}</Badge>
+                          <Badge tone="soft">{x.citations} citations</Badge>
                         </div>
                         <div className="mt-1 text-[15px] leading-relaxed text-ink">
-                          <Highlight text={x.t.replace(/\[\[E-\d+\]\]/g, '')} query={q} />
+                          <Highlight text={x.title} query={q} />
                         </div>
                       </div>
                       <ArrowUpRight size={16} className="mt-1 shrink-0 text-ink-3 transition-colors group-hover:text-primary" />
