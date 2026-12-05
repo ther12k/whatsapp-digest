@@ -56,7 +56,7 @@ Lime / Ocean / Violet themes.
 ## Stack
 
 - Frontend: Vite 7 + React 19 + TypeScript + Tailwind 4 + lucide-react
-- Backend: Bun 1.4 + Elysia 1.4 + SQLite (`bun:sqlite`, Turso-ready)
+- Backend: Bun 1.4 + Elysia 2.0.0-rc.7 (release candidate, pinned exactly) + SQLite (`bun:sqlite`, Turso-ready)
   — see "Backend" below. (The design doc says "Elysia 2"; no Elysia 2.x
   exists on npm yet — latest is 1.4.x, which is what is pinned.)
 - WhatsApp source: GOWA (go-whatsapp-web-multidevice), read-only — status,
@@ -255,6 +255,36 @@ to be committed.
     (the model ids and base URL are *settings*, not secrets)
   - `APP_SESSION_SECRET` — session secret for real server-side login
     (required before any public deployment with real auth)
+
+## Framework version (Elysia 2 RC)
+
+The backend runs `elysia@2.0.0-rc.7` — a **release candidate**, pinned to an
+exact version (no `^`), published 2026-12-04. `latest` on npm is still the
+1.4.32 stable line. Recorded here so nobody assumes production is on a
+stable framework.
+
+What the upgrade changed in this codebase:
+
+- Route registration is `(path, hook, handler)`. The 1.x
+  `(path, handler, hook)` order now **throws at startup**; rc.7's TypeScript
+  types still accept it, so a half-migrated route would only fail on the
+  first request. `server/test/elysia2.test.ts` asserts both orders.
+- `.onError` no longer receives a `code` string; errors dispatch by class
+  (`.onError(ValidationError, fn)`, `.onError(NotFound, fn)`).
+- Elysia 2's own defaults are 422 + `application/problem+json` for a
+  validation failure and problem+json for 404. This app keeps its existing
+  contract (400 `{error:"validation_error"}`, 404 `{error:"not_found"}`) via
+  the class handlers in `server/src/app.ts`.
+- Everything else the app uses is unchanged: cookies (`cookie[...].set/remove`
+  with HttpOnly/SameSite/Secure), `.guard({beforeHandle})` short-circuiting,
+  typed `t.Object`/`t.Record`/`t.Optional`, wildcard `*` params, `listen()`
+  and `server.requestIP`.
+- Elysia 2 declares `typebox`, `exact-mirror`, `openapi-types` and
+  `typescript` as peer dependencies; they are installed explicitly so
+  `bun install --frozen-lockfile` in CI resolves them.
+
+Rollback, if the RC misbehaves: revert this branch's merge commit and
+`bun install --frozen-lockfile` restores the 1.4.32 tree.
 
 ## Status
 
