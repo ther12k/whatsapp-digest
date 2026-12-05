@@ -34,7 +34,7 @@
 // database and are served ONLY behind the session guard below. There is
 // no public media URL: /api/media/:id/file without a session answers 401.
 import type { Database } from "bun:sqlite";
-import { Elysia, t } from "elysia";
+import { Elysia, NotFound, t, ValidationError } from "elysia";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AppConfig } from "./config";
@@ -213,13 +213,22 @@ export function createApp(config: AppConfig, db: Database) {
   const gowa = new GowaClient(config);
 
   const app = new Elysia()
-    .onError(({ code, error }) => {
-      if (code === "VALIDATION") {
-        return Response.json({ error: "validation_error", message: String(error) }, { status: 400 });
-      }
-      if (code === "NOT_FOUND") {
-        return Response.json({ error: "not_found" }, { status: 404 });
-      }
+    // Elysia 2 error handling (differs from 1.4 in three ways that matter):
+    // 1. The context no longer carries a `code` string; an error is
+    //    dispatched by class. `.onError(Class, fn)` is checked first, then
+    //    the generic handler.
+    // 2. The default 422 validation response and the default 404 both use
+    //    RFC 9457 problem+json. This app has always answered 400
+    //    `{error:"validation_error"}` / 404 `{error:"not_found"}`, and every
+    //    client and test expects that, so the handlers below keep it.
+    // 3. Elysia 2 answers 404 itself only when no route matched; an unknown
+    //    /api/* path still reaches the catch-all route, which answers 404
+    //    from the route body (unchanged).
+    .onError(ValidationError, ({ error }) =>
+      Response.json({ error: "validation_error", message: String(error) }, { status: 400 }),
+    )
+    .onError(NotFound, () => Response.json({ error: "not_found" }, { status: 404 }))
+    .onError(({ error }) => {
       console.error("[api] unhandled error:", error);
       return Response.json({ error: "internal_error" }, { status: 500 });
     })
@@ -252,6 +261,7 @@ export function createApp(config: AppConfig, db: Database) {
 
     .post(
       "/api/auth/setup",
+      { body: t.Object({ password: t.String({ minLength: 8 }) }) },
       async ({ body, cookie }) => {
         if (isAdminSetup(db)) {
           return Response.json(
@@ -271,12 +281,11 @@ export function createApp(config: AppConfig, db: Database) {
         });
         opsLog(db, "auth_setup_completed", { detail: "first admin password set" });
         return { ok: true, message: "Admin password set. You are now logged in." };
-      },
-      { body: t.Object({ password: t.String({ minLength: 8 }) }) },
-    )
+      })
 
     .post(
       "/api/auth/login",
+      { body: t.Object({ password: t.String() }) },
       async ({ body, cookie, request, server }) => {
         const ip = clientIp({ request, server });
         if (isLoginLockedOut(db, ip)) {
@@ -317,9 +326,7 @@ export function createApp(config: AppConfig, db: Database) {
           secure: config.env === "production",
         });
         return { ok: true };
-      },
-      { body: t.Object({ password: t.String() }) },
-    )
+      })
 
     .post("/api/auth/logout", ({ cookie }) => {
       const token = parseSessionCookie(cookieValue(cookie, SESSION_COOKIE), config.sessionSecret);
@@ -340,6 +347,12 @@ export function createApp(config: AppConfig, db: Database) {
         guarded
           .post(
             "/api/auth/change-password",
+            {
+              body: t.Object({
+                current_password: t.String(),
+                new_password: t.String({ minLength: 8 }),
+              }),
+            },
             async ({ body, cookie }) => {
               const token = parseSessionCookie(cookieValue(cookie, SESSION_COOKIE), config.sessionSecret);
               if (!token) return Response.json({ error: "unauthorized" }, { status: 401 });
@@ -353,14 +366,7 @@ export function createApp(config: AppConfig, db: Database) {
               db.query("DELETE FROM sessions WHERE id != ?").run(session?.id ?? "");
               opsLog(db, "auth_password_changed", {});
               return { ok: true };
-            },
-            {
-              body: t.Object({
-                current_password: t.String(),
-                new_password: t.String({ minLength: 8 }),
-              }),
-            },
-          )
+            })
 
           .get("/api/chats", () => {
             const rows = db
@@ -670,6 +676,12 @@ export function createApp(config: AppConfig, db: Database) {
 
           .post(
             "/api/digests/generate",
+            {
+              body: t.Object({
+                chat_jid: t.String({ minLength: 1 }),
+                period: t.String({ pattern: "^\\d{4}-(0[1-9]|1[0-2])$" }),
+              }),
+            },
             ({ body }) => {
               const chatJid = body.chat_jid;
               const period = body.period;
@@ -692,14 +704,7 @@ export function createApp(config: AppConfig, db: Database) {
               }
               opsLog(db, "digest_requested", { chatJid, detail: JSON.stringify({ period }) });
               return { ok: true, chat_jid: chatJid, period, ...started };
-            },
-            {
-              body: t.Object({
-                chat_jid: t.String({ minLength: 1 }),
-                period: t.String({ pattern: "^\\d{4}-(0[1-9]|1[0-2])$" }),
-              }),
-            },
-          )
+            })
 
           .post("/api/digests/probe", async () => {
             // Smallest possible paid test: one tiny call per configured
@@ -916,16 +921,18 @@ export function createApp(config: AppConfig, db: Database) {
 
           .post(
             "/api/backup",
+            { body: t.Optional(t.Object({ reason: t.Optional(t.String()) })) },
             ({ body }) => {
-              const result = runBackup(db, config, body?.reason ?? "manual");
+              // rc.7 types `t.Optional(t.Object(...))` as {} — the value is
+              // validated at runtime (absent body or {reason?: string}).
+              const reason = (body as { reason?: unknown } | undefined)?.reason;
+              const result = runBackup(db, config, typeof reason === "string" && reason ? reason : "manual");
               return {
                 ok: true,
                 ...result,
                 note: "This response describes the database copy. Media files are not inside the .db: the same run copies them next to the .db in the server backup directory (mediaPath), which a browser download of the .db does not include.",
               };
-            },
-            { body: t.Optional(t.Object({ reason: t.Optional(t.String()) })) },
-          )
+            })
 
           // ---- settings: single store (migration 0007) ----------------
           // Workspace settings live only in history.db (app_settings).
@@ -934,13 +941,12 @@ export function createApp(config: AppConfig, db: Database) {
 
           .put(
             "/api/settings",
+            { body: t.Optional(t.Record(t.String(), t.Any())) },
             ({ body }) => {
               const { settings, ignored } = putSettings(db, (body ?? {}) as Record<string, unknown>);
               opsLog(db, "settings_updated", { detail: JSON.stringify({ ignored }) });
               return { settings, ignored };
-            },
-            { body: t.Optional(t.Record(t.String(), t.Any())) },
-          )
+            })
 
           // ---- exports: server-side, masked, from history.db only -----
           .get("/api/export/chat/:jid", ({ params, query }) => {
@@ -1047,6 +1053,7 @@ export function createApp(config: AppConfig, db: Database) {
 
           .post(
             "/api/messages/:id/star",
+            { body: t.Object({ starred: t.Boolean() }) },
             ({ params, body }) => {
               const exists = db.query("SELECT id FROM messages WHERE id = ?").get(params.id);
               if (!exists) return Response.json({ error: "not_found", message: "Unknown message." }, { status: 404 });
@@ -1059,9 +1066,7 @@ export function createApp(config: AppConfig, db: Database) {
                 db.query("DELETE FROM starred_messages WHERE message_id = ?").run(params.id);
               }
               return { ok: true, message_id: params.id, starred: body.starred };
-            },
-            { body: t.Object({ starred: t.Boolean() }) },
-          ),
+            }),
     )
 
     // ---- static frontend (prod) -------------------------------------------

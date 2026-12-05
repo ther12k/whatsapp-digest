@@ -1,7 +1,9 @@
 # Prod status
 
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
-unit), schema **v9**. Last verified **2026-12-05** (live `curl` + login):
+unit), schema **v9**, **Elysia 2.0.0-rc.7** (release candidate, pinned
+exactly; npm `latest` is still the 1.4.32 stable line). Last verified
+**2026-12-05** (live `curl` + login):
 
 - **No network-level access control.** NPM proxy host id 27 has
   `access_list_id = 0` (access list 1 `wac-basic-auth` exists but is

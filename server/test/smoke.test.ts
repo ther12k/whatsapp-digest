@@ -111,6 +111,23 @@ describe("health + frontend placeholder", () => {
 });
 
 describe("auth flow", () => {
+  // Elysia 2's default validation response is 422 problem+json. This app
+  // answers 400 {error:"validation_error"} and always has; the override in
+  // app.ts is what keeps that true, so it is asserted here.
+  test("a too-short setup password is a 400 validation_error, not Elysia 2's default 422", async () => {
+    const short = await req("/api/auth/setup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: "x" }),
+    });
+    expect(short.res.status).toBe(400);
+    expect(short.res.headers.get("content-type")).toContain("application/json");
+    expect(short.json?.error).toBe("validation_error");
+    expect(String(short.json?.message)).toContain("ValidationError");
+    // Nothing was created by the rejected call.
+    expect((await req("/api/auth/status")).json?.setup_required).toBe(true);
+  });
+
   test("setup required at first, then setup works once", async () => {
     const { json } = await req("/api/auth/status");
     expect(json?.setup_required).toBe(true);
@@ -131,6 +148,25 @@ describe("auth flow", () => {
     });
     expect(again.res.status).toBe(409);
     expect(again.json?.error).toBe("already_setup");
+  });
+
+  test("the session cookie keeps its flags across the framework upgrade", async () => {
+    // A real login: setup already ran above, so this is the cookie a browser
+    // would receive.
+    const login = await req("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: PASSWORD }),
+    });
+    expect(login.res.status).toBe(200);
+    const raw = login.res.headers.get("set-cookie") ?? "";
+    expect(raw).toContain("wd_session=");
+    expect(raw.toLowerCase()).toContain("httponly");
+    expect(raw.toLowerCase()).toContain("samesite=lax");
+    expect(raw).toContain("Path=/");
+    // env=test, so Secure must NOT be set (it would break plain-HTTP tests).
+    expect(raw.toLowerCase()).not.toContain("secure");
+    cookie = raw.split(";")[0]!;
   });
 
   test("wrong password is 401, right password logs in and sets a session cookie", async () => {
