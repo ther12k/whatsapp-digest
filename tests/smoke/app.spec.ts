@@ -7,69 +7,34 @@
 // settings, and the media/auth guards.
 //
 // No real archive, no GOWA, no model endpoint, no key, no network.
+// (The first-run SETUP FORM has its own spec, setup.spec.ts, because it
+// needs a backend with no admin password yet.)
 import { expect, test, type Page } from "@playwright/test";
-import { spawn, type ChildProcess } from "node:child_process";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { PASSWORD, setupAdmin, startServer, stopServer, type SmokeServer } from "./harness";
 
 // @playwright/test is CommonJS; its standalone hook exports do not survive
 // ESM named-import interop. Use the hooks hung off `test` instead.
 const beforeAll = test.beforeAll.bind(test);
 const afterAll = test.afterAll.bind(test);
 
-// This spec runs under Node (Playwright), so `import.meta.dir` is not
-// available — resolve the directory from the module URL instead.
-const HERE = dirname(fileURLToPath(import.meta.url));
-
-let server: ChildProcess;
+let server: SmokeServer;
 let base = "";
-const PASSWORD = "synthetic-browser-smoke-pw";
 
 beforeAll(async () => {
-  const script = join(HERE, "server.ts");
-  server = spawn("bun", ["run", script], {
-    cwd: join(HERE, "..", ".."),
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, NODE_ENV: "test" },
-  });
-  base = await new Promise<string>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("smoke backend did not start in 30s")), 30_000);
-    let buffered = "";
-    server.stdout!.on("data", (chunk: Buffer) => {
-      buffered += chunk.toString();
-      const line = buffered.split("\n").find((l) => l.includes('"base"'));
-      if (!line) return;
-      clearTimeout(timer);
-      try {
-        resolve((JSON.parse(line) as { base: string }).base);
-      } catch (err) {
-        reject(err);
-      }
-    });
-    server.stderr!.on("data", (chunk: Buffer) => {
-      process.stderr.write(`[smoke-backend] ${chunk.toString()}`);
-    });
-    server.on("exit", (code) => reject(new Error(`smoke backend exited early (${code})`)));
-  });
-  // First-run setup happens here, once, through the same API the setup form
-  // posts to. No test may depend on another test having done it: every test
-  // must pass on its own (`npx playwright test -g <name>`), so the suite is
-  // order-independent by construction.
-  const setup = await fetch(`${base}/api/auth/setup`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ password: PASSWORD }),
-  });
-  if (!setup.ok) throw new Error(`smoke backend setup failed (${setup.status})`);
+  server = await startServer();
+  base = server.base;
+  // Setup happens here, once, through the same API the setup form posts to.
+  // No test may depend on another test having done it: every test must pass
+  // on its own (`npx playwright test -g <name>`).
+  await setupAdmin(base, PASSWORD);
 });
 
-afterAll(async () => {
-  server?.kill("SIGTERM");
+afterAll(() => {
+  stopServer(server);
 });
 
 /**
- * Log in through the real form, as a user does. The admin password exists
- * from beforeAll, so the sign-in form (not first-run setup) is on screen.
+ * Log in through the real form, as a user does.
  *
  * The login rate limiter only counts FAILURES and a success clears them,
  * so one failed-login test cannot lock the suite out.

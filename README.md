@@ -267,12 +267,15 @@ reason:
    OpenAI-compatible endpoint (`server/test/digest-models.test.ts`). No real
    key, no external call. This is what CI runs.
 2. **Browser smoke tests — loopback, synthetic data.**
-   `npx playwright test --config playwright.config.ts` (9 tests) starts the
-   real backend on a random loopback port with a temp DB and the fictional
-   fixtures, then drives the built bundle in Chromium: first-run setup,
+   `npx playwright test --config playwright.config.ts` (12 tests across two
+   specs) starts the real backend on a random loopback port with a temp DB
+   and the fictional fixtures, then drives the built bundle in Chromium:
+   the first-run setup form (own spec, own backend — `setup.spec.ts`), then
    sign-in, wrong password, dashboard, chat reader, media filter, search,
-   digests empty state, settings, 401 media URLs, logout. CI runs this too;
-   it needs no key and touches no real archive.
+   digests empty state, settings, saving an unrelated setting without
+   pinning the digest fields, 401 media URLs, logout. Every test also passes
+   alone (`-g <name>`), and each backend removes its temp directory. CI runs
+   this too; it needs no key and touches no real archive.
 3. **Live QA smoke — opt-in only.** `DIGEST_LIVE_TEST=1 DIGEST_API_KEY=…
    bun test test/live-digest.test.ts` calls the real 9Router endpoint and
    measures which models answer, latency and token cost. It is skipped unless
@@ -285,10 +288,16 @@ and `DIGEST_API_BASE_URL` (defaults in `.env.example`). Resolution order
 is **app setting → environment → built-in default**: what is saved in
 Settings → Digest policy always wins, a `DIGEST_*` env var applies only
 while the matching field is empty, and `/api/digests` reports which source
-won per field (`generation.sources`). The base URL is restricted to
-allowlisted https hosts (`DIGEST_ALLOWED_API_HOSTS`, default
+won per field (`generation.sources`). `GET /api/settings` reports the
+effective digest values (not the built-in defaults standing in for an
+unstored field), and a save sends only the keys that changed — so saving an
+unrelated setting can never pin a default over an env var. A refused value
+comes back under `rejected` with a reason the screen shows. The base URL is
+restricted to allowlisted https hosts (`DIGEST_ALLOWED_API_HOSTS` is the
+complete list — it replaces, does not add to, the default
 `9router.halotec.my.id`; plain http to loopback only) because the key and
-the month's message text are sent there. Every digest records the model
+the month's message text are sent there, and a redirect from the endpoint is
+refused rather than followed. Every digest records the model
 that answered: `model_provenance` for the stored text, per-chunk
 attribution on `chunk_summaries`, and the full attempt log (including
 fallbacks) on `digest_jobs.attempts`.
@@ -324,9 +333,14 @@ Rollback, if the RC misbehaves: revert commit `e362a1f` ("Upgrade backend
 to Elysia 2.0.0-rc.7", merged via `2ca6a3a` — it is the only commit that
 touches `server/package.json`'s elysia line), then `cd server &&
 bun install --frozen-lockfile`, `npm run build`, and redeploy the bundle.
-That restores the 1.4.32 tree. This procedure has **not** been rehearsed
-on a throwaway host yet — treat it as an untested path while production
-runs an RC.
+That restores the 1.4.32 tree.
+
+**Rehearsed on 2026-12-06** in an isolated worktree: `git revert --no-commit
+e362a1f` conflicts only in `README.md` and `docs/PROD_STATUS.md` (this
+section); the server files revert cleanly, `bun install --frozen-lockfile`
+installs 1.4.32, and `cd server && bun test` gives 90 pass / 0 fail / 2 skip
+on 1.4.32. Typecheck, fresh-DB start, the browser suite, and the deploy step
+itself were not part of the rehearsal.
 
 ## Status
 

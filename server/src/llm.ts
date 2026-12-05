@@ -17,9 +17,11 @@
 //   DIGEST_MODEL_PROVIDER      default "9router" (label when a model id has
 //                              no vendor/ prefix)
 //   DIGEST_API_BASE_URL        default "https://9router.halotec.my.id/v1"
-//   DIGEST_ALLOWED_API_HOSTS   extends the hosts the endpoint may use
-//                              (default "9router.halotec.my.id"; plain http
-//                              is allowed to loopback only, for local stubs)
+//   DIGEST_ALLOWED_API_HOSTS   the complete set of hosts the endpoint may
+//                              use (comma-separated; it REPLACES the
+//                              default "9router.halotec.my.id", it does
+//                              not add to it — plain http is allowed to
+//                              loopback only, for local stubs)
 //   DIGEST_API_KEY             no default — absent means generation is off.
 //
 // Rules enforced here:
@@ -39,7 +41,7 @@
 //   the run refuses to start unless the operator has explicitly enabled
 //   generation (Settings → Digest policy → Generation enabled).
 import type { AppConfig } from "./config";
-import { DIGEST_MODEL_DEFAULTS, apiUrlAllowed, getSettings, storedSettings } from "./settings";
+import { DIGEST_MODEL_DEFAULTS, apiUrlAllowed, getSettings, rawStoredSetting, storedSettings } from "./settings";
 
 export interface LlmMessage {
   role: "system" | "user";
@@ -51,6 +53,11 @@ export interface LlmCallResult {
   text: string;
   provider: string;
   model: string;
+  /** HTTP status of the answer (200 in practice; kept honest). */
+  status: number;
+  /** Attempts that failed before this one answered, in call order. A
+   *  rate-limited orchestrator followed by a fallback must record both. */
+  attempts: LlmCallFailure["attempts"];
   promptTokens: number | null;
   completionTokens: number | null;
   latencyMs: number;
@@ -131,7 +138,9 @@ export type ModelRole = "primary" | "submodel";
 
 /** Resolve what to call from settings + environment. Returns the reason
  *  generation is unavailable instead of throwing on a half-configured
- *  workspace. */
+ *  workspace. `stored` is what app_settings actually holds: a stored value
+ *  that the policy refuses must be reported, not silently replaced by the
+ *  default host. */
 export function generationConfig(db: Parameters<typeof getSettings>[0]): GenerationConfig & { problem: string | null } {
   const s = getSettings(db);
   const stored = storedSettings(db);
@@ -168,9 +177,22 @@ export function generationConfig(db: Parameters<typeof getSettings>[0]): Generat
     },
   };
   let problem: string | null = null;
+  // Read the base URL raw: storedSettings omits a value the policy now
+  // refuses, and an invalid stored value must be REPORTED, not treated as
+  // unset (which would silently resolve the default host instead).
+  const rawStoredUrl = rawStoredSetting(db, "digestApiBaseUrl");
+  const storedUrl = typeof rawStoredUrl === "string" ? rawStoredUrl.trim() : "";
+  const storedUrlPolicy = storedUrl ? apiUrlAllowed(storedUrl) : { ok: true, reason: null };
   if (!cfg.enabled) problem = "Digest generation is off (Settings → Digest policy → Generation enabled).";
   else if (!cfg.baseUrl) problem = "No API base URL is set (Settings → Digest policy).";
-  else {
+  else if (!storedUrlPolicy.ok) {
+    // A stored URL that the policy now refuses is NOT silently replaced by
+    // the default host: the operator would see "ready" and the key plus
+    // message text would go somewhere they never chose.
+    problem =
+      `The API base URL saved in Settings is not allowed (${storedUrlPolicy.reason}). ` +
+      "Clear that field or point it at an allowlisted host; nothing is sent to a different endpoint.";
+  } else {
     // Defense in depth: the settings API already rejects a disallowed
     // URL, and this check also covers one arriving via the environment.
     const urlPolicy = apiUrlAllowed(cfg.baseUrl);
@@ -238,6 +260,11 @@ async function callOnce(
         stream: false,
       }),
       signal: AbortSignal.timeout(cfg.timeoutMs),
+      // Never follow a redirect. Tested on Bun 1.4: the Authorization
+      // header is dropped across origins, but a 307/308 re-sends the POST
+      // body — this month's message text — to the new location. The
+      // allowlisted host must answer in place.
+      redirect: "manual",
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -246,6 +273,11 @@ async function callOnce(
       attempts: [{ provider, model, status: null, error: `request failed: ${detail}` }],
       error: `request failed: ${detail}`,
     };
+  }
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get("location") ?? "an unknown location";
+    const detail = `the endpoint answered HTTP ${res.status} and tried to redirect to ${location}; the key and message text are not sent there (no allowlisted endpoint redirects)`;
+    return { ok: false, attempts: [{ provider, model, status: res.status, error: detail }], error: detail };
   }
   const text = await res.text();
   if (!res.ok) {
@@ -277,6 +309,8 @@ async function callOnce(
     text: content,
     provider,
     model,
+    status: res.status,
+    attempts: [],
     promptTokens: body.usage?.prompt_tokens ?? null,
     completionTokens: body.usage?.completion_tokens ?? null,
     latencyMs: Date.now() - started,
@@ -306,7 +340,12 @@ export async function callModel(
   for (const model of candidates) {
     const provider = providerOf(model, cfg.provider);
     const result = await callOnce(cfg, provider, model, messages);
-    if (result.ok) return result;
+    if (result.ok) {
+      // Carry the failures that led here: a run whose orchestrator was
+      // rate-limited and whose fallback answered must record both, or the
+      // attempt log claims the fallback was tried first.
+      return { ...result, attempts };
+    }
     attempts.push(...result.attempts);
   }
   const summary = attempts.map((a) => `${a.model}: ${a.error}`).join(" | ");

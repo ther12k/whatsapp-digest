@@ -180,6 +180,10 @@ export type ApiDigestMonth = {
   headings: string[];
   model: string | null;
   provider: string | null;
+  /** For a chunked month: how many chunk summaries fed the stored digest,
+   *  and which model(s) wrote them. 0 for a single-call month. */
+  chunk_summaries: number;
+  chunk_models: string[];
   generated_at: string | null;
   /** False when a run would be refused; `blocked_reason` says why. */
   can_generate: boolean;
@@ -402,7 +406,7 @@ export const api = {
   schema: () => apiFetch<ApiSchema>('/api/schema'),
   settings: () => apiFetch<{ settings: ApiSettings }>('/api/settings'),
   saveSettings: (patch: Partial<ApiSettings>) =>
-    apiFetch<{ settings: ApiSettings; ignored: string[] }>('/api/settings', {
+    apiFetch<{ settings: ApiSettings; ignored: string[]; rejected: { key: string; reason: string }[] }>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),

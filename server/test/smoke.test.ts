@@ -742,7 +742,9 @@ describe("settings + exports (single store)", () => {
       body: JSON.stringify({ chunkDays: 7, workspaceName: "Synthetic workspace", nope: true, density: "wide" }),
     });
     expect(put.res.status).toBe(200);
-    expect((put.json?.ignored as string[]).sort()).toEqual(["density", "nope"]);
+    // Unknown key -> ignored; known key with a refused value -> rejected.
+    expect(put.json?.ignored as string[]).toEqual(["nope"]);
+    expect(((put.json?.rejected ?? []) as { key: string }[]).map((r) => r.key)).toEqual(["density"]);
     const after = await req("/api/settings");
     const s1 = after.json?.settings as Record<string, unknown>;
     expect(s1.chunkDays).toBe(7);
@@ -760,7 +762,10 @@ describe("settings + exports (single store)", () => {
         body: JSON.stringify({ [key]: "sk-synthetic-not-a-real-key-0123456789abcdef" }),
       });
       expect(put.res.status).toBe(200);
-      expect(put.json?.ignored as string[]).toContain(key);
+      // Known key, refused value: reported under `rejected` with a reason.
+      const rejected = (put.json?.rejected ?? []) as { key: string; reason: string }[];
+      expect(rejected.map((r) => r.key)).toContain(key);
+      expect(rejected.find((r) => r.key === key)?.reason).toContain("credential");
     }
     const after = await req("/api/settings");
     const s = after.json?.settings as Record<string, unknown>;
@@ -777,7 +782,8 @@ describe("settings + exports (single store)", () => {
         body: JSON.stringify({ digestApiBaseUrl: url }),
       });
       expect(put.res.status).toBe(200);
-      expect(put.json?.ignored as string[]).toContain("digestApiBaseUrl");
+      const rejected = (put.json?.rejected ?? []) as { key: string; reason: string }[];
+      expect(rejected.map((r) => r.key)).toContain("digestApiBaseUrl");
     }
     // Defense in depth: even a disallowed URL arriving via the environment
     // (which PUT cannot veto) makes generation refuse rather than send.

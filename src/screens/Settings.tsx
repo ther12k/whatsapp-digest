@@ -315,6 +315,20 @@ export function Settings({ params }: { params: Record<string, string> }) {
 
           {tab === 'digest' && (
             <div className="divide-y divide-line">
+              {store.settingsRejected.length > 0 && (
+                <div className="py-4">
+                  <Note tone="warn">
+                    <span className="font-medium">Not saved:</span>{' '}
+                    {store.settingsRejected.map((line, i) => (
+                      <span key={line}>
+                        {i > 0 && '; '}
+                        {line}
+                      </span>
+                    ))}
+                    . The field kept its previous value.
+                  </Note>
+                </div>
+              )}
               <div className="py-4">
                 <Note tone={gen?.configured ? 'ok' : 'info'}>
                   {gen

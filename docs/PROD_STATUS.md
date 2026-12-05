@@ -69,9 +69,11 @@ enabled". Model resolution is **app setting → environment → built-in
 default**: what is saved in Settings always wins, a `DIGEST_*` env var
 applies only while the matching field is empty, and `/api/digests` reports
 which source won per field. The base URL is restricted to allowlisted
-https hosts (`DIGEST_ALLOWED_API_HOSTS`, default `9router.halotec.my.id`;
-plain http to loopback only) because the API key and the month's message
-text are sent there. The key is the server environment variable
+https hosts (`DIGEST_ALLOWED_API_HOSTS` is the complete list — it replaces,
+does not add to, the default `9router.halotec.my.id`; plain http to loopback
+only) because the API key and the month's message
+text are sent there, and a redirect from the endpoint is refused rather than
+followed. The key is the server environment variable
 `DIGEST_API_KEY` (`OPENAI_API_KEY` counts only when the base URL host is
 `api.openai.com`) and is never stored in `history.db` or sent to the
 browser.
@@ -137,12 +139,15 @@ Both stored digests are **real model summaries**, not placeholders:
 
 ## Test layers
 
-1. `cd server && bun test` — 96 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 103 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
-2. `npx playwright test --config playwright.config.ts` — 9 pass, and each
-   test also passes in isolation (`-g <name>`): setup happens once in
-   `beforeAll` through the API, every test gets its own page fixture, and
-   the smoke backend removes its temp directory on shutdown. Loopback,
+2. `npx playwright test --config playwright.config.ts` — 12 pass across
+   three specs, and each test also passes in isolation (`-g <name>`):
+   setup happens once in `beforeAll` through the API, every test gets its
+   own page fixture, and each backend removes its temp directory on
+   shutdown. `setup.spec.ts` owns the first-run form, `delta-save.spec.ts`
+   spawns a backend with `DIGEST_ORCHESTRATOR_MODEL` set and proves a UI
+   save of an unrelated field leaves the env value in charge. Loopback,
    synthetic fixtures, real backend + built bundle in Chromium.
 3. `DIGEST_LIVE_TEST=1 … bun test test/live-digest.test.ts` — opt-in only,
    real 9Router, never in CI.
