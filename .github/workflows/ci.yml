@@ -9,7 +9,7 @@
 # No secrets are needed for CI and none are used here. When a deploy job
 # is added later, credentials must come from GitHub Actions secrets
 # referenced BY NAME ONLY, never as values in this file:
-#   GOWA_API_KEY, DIGEST_MODEL_PROVIDER, DIGEST_MODEL, DIGEST_API_KEY,
+#   GOWA_API_KEY, DIGEST_API_KEY,
 #   APP_SESSION_SECRET
 # (GOWA_BASE_URL is a plain variable, not a secret.)
 # See README.md "Secrets — read this" and docs/RUNBOOK.md.
