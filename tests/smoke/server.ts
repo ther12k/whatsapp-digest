@@ -7,7 +7,7 @@
 // test can read the base URL, then stays up until killed.
 //
 // Nothing real is touched: no history.db, no GOWA, no model endpoint.
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, runMigrations } from "../../server/src/db";
@@ -28,11 +28,26 @@ const app = createApp(config, db);
 app.listen({ port: 0, hostname: "127.0.0.1" });
 const port = app.server!.port;
 
-process.on("SIGTERM", () => {
-  app.stop();
-  db.close();
-  process.exit(0);
-});
+// Stop cleanly and remove the temp directory — this server is killed by
+// the Playwright afterAll on every run, and one SQLite dir per run is
+// exactly the litter a smoke suite must not leave in /tmp.
+const shutdown = () => {
+  try {
+    app.stop();
+  } finally {
+    try {
+      db.close();
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } finally {
+        process.exit(0);
+      }
+    }
+  }
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
 
 // The smoke test reads this line to get the URL. Keep it a single line.
 console.log(JSON.stringify({ base: `http://127.0.0.1:${port}`, password: "synthetic-browser-smoke-pw" }));

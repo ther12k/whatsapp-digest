@@ -14,6 +14,8 @@ import { fetchOneMedia, fetchPendingMedia, pendingMediaRows } from "../src/media
 import { GowaClient } from "../src/gowa";
 import { runBackup } from "../src/backup";
 import { createApp } from "../src/app";
+import { generationConfig } from "../src/llm";
+import { putSettings } from "../src/settings";
 import { DIRECT_JID, GROUP_JID, seedSmokeFixture, testConfig } from "./fixtures";
 
 const PASSWORD = "synthetic-test-password-1";
@@ -71,7 +73,7 @@ beforeAll(() => {
   db = openDb(config);
   let backupRequested = false;
   const migration = runMigrations(db, config, { onBeforeMigrate: () => { backupRequested = true; } });
-  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8, 9], version: 9 });
+  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], version: 10 });
   expect(backupRequested).toBe(false);
   seedSmokeFixture(db);
   app = createApp(config, db);
@@ -94,7 +96,7 @@ describe("health + frontend placeholder", () => {
     const { res, json } = await req("/api/health");
     expect(res.status).toBe(200);
     expect(json?.status).toBe("ok");
-    expect(json?.schema_version).toBe(9);
+    expect(json?.schema_version).toBe(10);
     expect(json?.gowa).toMatchObject({ connected: null });
     // Public endpoint: no DB path, no row counts, no upstream URL.
     expect(json).not.toHaveProperty("db");
@@ -748,6 +750,47 @@ describe("settings + exports (single store)", () => {
     expect(s1.density).toBe("comfortable");
     const row = db.query("SELECT value FROM app_settings WHERE key = 'chunkDays'").get() as { value: string };
     expect(row.value).toBe("7");
+  });
+
+  test("a credential-shaped value is refused in every digest model field, including the subagent", async () => {
+    for (const key of ["digestPrimaryModel", "digestSubmodelModel", "digestFallbackModels"]) {
+      const put = await req("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ [key]: "sk-synthetic-not-a-real-key-0123456789abcdef" }),
+      });
+      expect(put.res.status).toBe(200);
+      expect(put.json?.ignored as string[]).toContain(key);
+    }
+    const after = await req("/api/settings");
+    const s = after.json?.settings as Record<string, unknown>;
+    expect(s.digestPrimaryModel).not.toContain("sk-");
+    expect(s.digestSubmodelModel).not.toContain("sk-");
+    expect(s.digestFallbackModels).not.toContain("sk-");
+  });
+
+  test("a base URL outside the allowed hosts is refused, and the key would not follow it", async () => {
+    for (const url of ["http://evil.example.com/v1", "https://unlisted.example.com/v1", "not a url"]) {
+      const put = await req("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ digestApiBaseUrl: url }),
+      });
+      expect(put.res.status).toBe(200);
+      expect(put.json?.ignored as string[]).toContain("digestApiBaseUrl");
+    }
+    // Defense in depth: even a disallowed URL arriving via the environment
+    // (which PUT cannot veto) makes generation refuse rather than send.
+    // The switch is off in this suite, so it is enabled for this one check.
+    putSettings(db, { digestGenerationEnabled: true });
+    process.env.DIGEST_API_BASE_URL = "https://unlisted.example.com/v1";
+    try {
+      const cfg = generationConfig(db);
+      expect(cfg.problem).toContain("not allowed");
+    } finally {
+      delete process.env.DIGEST_API_BASE_URL;
+      putSettings(db, { digestGenerationEnabled: false });
+    }
   });
 
   test("unauthenticated export is 401", async () => {

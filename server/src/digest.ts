@@ -25,7 +25,15 @@
 import type { Database } from "bun:sqlite";
 import type { AppConfig } from "./config";
 import { newId, nowIso, opsLog } from "./db";
-import { callModel, generationConfig, providerOf, type GenerationConfig, type LlmMessage } from "./llm";
+import {
+  callModel,
+  generationConfig,
+  providerOf,
+  type GenerationConfig,
+  type LlmMessage,
+  type LlmResult,
+  type ModelRole,
+} from "./llm";
 import { getSettings } from "./settings";
 
 export const PROMPT_VERSION = "digest-p1";
@@ -430,10 +438,38 @@ export async function generateDigest(
     detail: JSON.stringify({ period, messages: messages.length, model: cfg.primary, fallbacks: cfg.fallbacks }),
   });
 
+  // Every model attempt of this run, ok or failed, in call order — stored
+  // on the job row so a fallback chain stays auditable after the fact.
+  const callLog: {
+    role: ModelRole;
+    provider: string;
+    model: string;
+    ok: boolean;
+    status: number | null;
+    error: string | null;
+    prompt_tokens: number | null;
+    completion_tokens: number | null;
+  }[] = [];
+  const recordCall = (role: ModelRole, result: LlmResult) => {
+    if (result.ok) {
+      callLog.push({
+        role, provider: result.provider, model: result.model, ok: true, status: 200, error: null,
+        prompt_tokens: result.promptTokens, completion_tokens: result.completionTokens,
+      });
+    } else {
+      for (const a of result.attempts) {
+        callLog.push({
+          role, provider: a.provider, model: a.model, ok: false, status: a.status, error: a.error,
+          prompt_tokens: null, completion_tokens: null,
+        });
+      }
+    }
+  };
+
   const fail = (error: string, detail: string): DigestRunResult => {
     db.query(
-      "UPDATE digest_jobs SET status = 'failed', error_code = ?, error_detail = ?, finished_at = ? WHERE id = ?",
-    ).run(error, detail.slice(0, 1_000), nowIso(), jobId);
+      "UPDATE digest_jobs SET status = 'failed', error_code = ?, error_detail = ?, attempts = ?, finished_at = ? WHERE id = ?",
+    ).run(error, detail.slice(0, 1_000), JSON.stringify(callLog), nowIso(), jobId);
     opsLog(db, "digest_failed", { jobId, level: "error", chatJid, detail: detail.slice(0, 500) });
     return { ...empty, error, detail };
   };
@@ -456,7 +492,15 @@ export async function generateDigest(
   let lastModel: string | null = null;
   let lastProvider: string | null = null;
   let combined = "";
-  const chunkRows: { start: string; end: string; body: string }[] = [];
+  const chunkRows: {
+    start: string;
+    end: string;
+    body: string;
+    provider: string;
+    model: string;
+    promptTokens: number | null;
+    completionTokens: number | null;
+  }[] = [];
 
   const addUsage = (p: number | null, c: number | null) => {
     if (p !== null) promptTokens = (promptTokens ?? 0) + p;
@@ -480,6 +524,7 @@ export async function generateDigest(
       },
     ]);
     if (!answer.ok) return fail("model_unavailable", answer.error);
+    recordCall("primary", answer);
     addUsage(answer.promptTokens, answer.completionTokens);
     lastModel = answer.model;
     lastProvider = answer.provider;
@@ -516,10 +561,19 @@ export async function generateDigest(
         "submodel",
       );
       if (!answer.ok) return fail("model_unavailable", `chunk ${chunkIndex}: ${answer.error}`);
+      recordCall("submodel", answer);
       addUsage(answer.promptTokens, answer.completionTokens);
       lastModel = answer.model;
       lastProvider = answer.provider;
-      chunkRows.push({ start: chunk.start, end: chunk.end, body: answer.text });
+      chunkRows.push({
+        start: chunk.start,
+        end: chunk.end,
+        body: answer.text,
+        provider: answer.provider,
+        model: answer.model,
+        promptTokens: answer.promptTokens,
+        completionTokens: answer.completionTokens,
+      });
       // Renumber chunk-local references onto the month-wide numbers the
       // synthesis pass will use.
       const base = messages.indexOf(chunk.messages[0]!);
@@ -540,6 +594,7 @@ export async function generateDigest(
       },
     ]);
     if (!answer.ok) return fail("model_unavailable", `synthesis: ${answer.error}`);
+    recordCall("primary", answer);
     addUsage(answer.promptTokens, answer.completionTokens);
     lastModel = answer.model;
     lastProvider = answer.provider;
@@ -566,6 +621,7 @@ export async function generateDigest(
       db.query("DELETE FROM digest_citations WHERE section_id IN (SELECT id FROM digest_sections WHERE window_id = ?)").run(existing.id);
       db.query("DELETE FROM digest_sections WHERE window_id = ?").run(existing.id);
       db.query("DELETE FROM model_provenance WHERE window_id = ?").run(existing.id);
+      db.query("DELETE FROM chunk_summaries WHERE window_id = ?").run(existing.id);
       db.query(
         `UPDATE digest_windows SET status = ?, message_count = ?, first_message_at = ?, last_message_at = ?,
            version = ?, closed_at = ?, updated_at = ? WHERE id = ?`,
@@ -591,19 +647,29 @@ export async function generateDigest(
       insertSection.run(sectionId, windowId, i + 1, s.heading, s.body_md);
       for (const c of s.citations) insertCitation.run(sectionId, c.message_id, c.excerpt);
     });
+    // model_provenance keeps one row per window: the model that wrote the
+    // stored digest text (the single call, or the synthesis pass of a
+    // chunked month). Per-chunk attribution lives on chunk_summaries and
+    // the full attempt log on digest_jobs.attempts.
     db.query(
       `INSERT INTO model_provenance (window_id, provider, model, prompt_version, input_message_count, generated_at)
        VALUES (?, ?, ?, ?, ?, ?)`,
     ).run(windowId, lastProvider, lastModel, PROMPT_VERSION, messages.length, nowIso());
+    const insertChunk = db.query(
+      `INSERT INTO chunk_summaries (id, chunk_id, body_md, created_at, window_id, chunk_index, chunk_start, chunk_end, provider, model, usage_prompt_tokens, usage_completion_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
     for (const [i, chunk] of chunkRows.entries()) {
-      db.query("INSERT INTO chunk_summaries (id, chunk_id, body_md, created_at) VALUES (?, ?, ?, ?)").run(
+      insertChunk.run(
         newId(), `${jobId}:${i + 1}:${chunk.start}..${chunk.end}`, chunk.body, nowIso(),
+        windowId, i + 1, chunk.start, chunk.end, chunk.provider, chunk.model,
+        chunk.promptTokens, chunk.completionTokens,
       );
     }
     db.query(
       `UPDATE digest_jobs SET status = 'succeeded', finished_at = ?, provider = ?, model = ?,
-         usage_prompt_tokens = ?, usage_completion_tokens = ? WHERE id = ?`,
-    ).run(nowIso(), lastProvider, lastModel, promptTokens, completionTokens, jobId);
+         usage_prompt_tokens = ?, usage_completion_tokens = ?, attempts = ? WHERE id = ?`,
+    ).run(nowIso(), lastProvider, lastModel, promptTokens, completionTokens, JSON.stringify(callLog), jobId);
   })();
 
   const citationCount = parsed.sections.reduce((n, s) => n + s.citations.length, 0);

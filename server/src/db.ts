@@ -14,7 +14,7 @@ import type { AppConfig } from "./config";
 
 export type Db = Database;
 
-const KNOWN_MIGRATIONS = 9; // 0001..0009 in src/migrations/
+const KNOWN_MIGRATIONS = 10; // 0001..0010 in src/migrations/
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");

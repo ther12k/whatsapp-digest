@@ -321,7 +321,7 @@ export function Settings({ params }: { params: Record<string, string> }) {
                     ? gen.configured
                       ? `Generation is ready: ${gen.primary}${gen.submodel ? ` (subagent ${gen.submodel})` : ''}${gen.fallbacks.length ? `, fallback ${gen.fallbacks.join(', ')}` : ''} via ${gen.base_url}, provider ${gen.provider}. ` +
                         (Object.values(gen.sources).includes('env')
-                          ? 'Some values come from server environment variables, which win over these fields until the env var is removed.'
+                          ? 'These fields win over the server environment — a DIGEST_* env var applies only while the matching field here is empty.'
                           : 'Applied on the next run — no redeploy.')
                       : `Generation is not ready: ${gen.problem}`
                     : 'Generation settings have not loaded yet.'}
@@ -331,7 +331,7 @@ export function Settings({ params }: { params: Record<string, string> }) {
               <SettingRow label="Generation enabled" description="Off by default. Nothing runs and no message text leaves this server until this is on.">
                 <Switch checked={s.digestGenerationEnabled} onChange={(v) => set({ digestGenerationEnabled: v })} />
               </SettingRow>
-              <SettingRow label="API base URL" description="OpenAI-compatible endpoint. The API key comes from the server environment.">
+              <SettingRow label="API base URL" description="OpenAI-compatible endpoint, restricted to allowlisted https hosts (loopback http allowed for local stubs). The API key comes from the server environment.">
                 <Input value={s.digestApiBaseUrl} onChange={(e) => set({ digestApiBaseUrl: e.target.value })} className="w-[320px]" placeholder="https://…/v1" />
               </SettingRow>
               <SettingRow label="Orchestrator model" description={`Writes the final digest. Provider prefix comes from the model id (e.g. glm/glm-5.4).${gen ? ` Source: ${gen.sources.orchestrator}.` : ''}`}>

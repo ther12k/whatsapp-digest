@@ -5,7 +5,7 @@ ther12k. Companion to the design doc
 (`whatsapp-digest-design.md`, §9 Operations) and `README.md`.
 
 > **Status note (2026-12-05, updated):** the backend is **live** on ther12k
-> (`wac.service`, user unit, port 3002, schema v9), verified by `curl`
+> (`wac.service`, user unit, port 3002, schema v10), verified by `curl`
 > and a real login — the entry point, routes, real server-side login,
 > sync/backup CLIs, authenticated media delivery, and the health endpoint
 > all exist and are verified. What is still **PENDING** is the scheduler
