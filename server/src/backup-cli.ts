@@ -5,7 +5,8 @@
 // The backup is a consistent copy via VACUUM INTO (not a raw WAL
 // file copy) into BACKUP_DIR (default server/backups/), named
 // digest-YYYY-MM-DD-HHMM-<reason>.db. Media files are NOT inside
-// the .db — back up data/media/ alongside it. Exit 0 on success,
+// the .db — the same run copies data/media/ next to it as
+// digest-...-media/ (printed as mediaPath). Exit 0 on success,
 // 1 on failure (a failed backup must block the migration / month
 // close that asked for it).
 import { loadConfig } from "./config";
@@ -22,7 +23,11 @@ const reason = process.argv[2] ?? "manual";
 try {
   const result = runBackup(db, config, reason);
   console.log(JSON.stringify(result, null, 2));
-  console.log("NOTE: database only — media files live outside the .db; copy data/media/ alongside it.");
+  console.log(
+    result.mediaPath
+      ? `Media copy: ${result.mediaPath} (${result.mediaFiles} files, ${result.mediaBytes} bytes) — restore it as data/media/ next to the .db.`
+      : "No media files to copy.",
+  );
   db.close();
   process.exit(0);
 } catch (err) {

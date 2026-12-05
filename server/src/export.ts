@@ -52,12 +52,25 @@ export function isBarePhoneNumber(value: string | null | undefined): boolean {
   return digits.length >= 7 && digits.length <= 15;
 }
 
-/** sender_name for exports: a bare phone number is replaced by the
- *  SHA-256 of its digits, the same treatment JID fields get. */
+/** A bare phone number is replaced by the SHA-256 of its digits, the same
+ *  treatment JID fields get. Returns the masked value and whether it was
+ *  masked, so callers can say so instead of implying a real name. */
+export function maskPhoneName(name: string): { value: string; masked: boolean } {
+  if (!isBarePhoneNumber(name)) return { value: name, masked: false };
+  return { value: sha256Hex(name.trim().replace(/\D/g, "")), masked: true };
+}
+
+/** sender_name for exports: a bare phone number is hashed (see header). */
 export function maskSenderName(name: string | null): string | null {
   if (name === null) return null;
-  if (!isBarePhoneNumber(name)) return name;
-  return sha256Hex(name.trim().replace(/\D/g, ""));
+  return maskPhoneName(name).value;
+}
+
+/** Chat display name for exports. A direct chat's name can be the raw
+ *  phone number itself, so the same rule applies to the chat scope, the
+ *  Markdown title and the download filename. */
+export function maskChatName(name: string): { value: string; masked: boolean } {
+  return maskPhoneName(name);
 }
 
 export type ExportMessage = {
@@ -81,7 +94,14 @@ export type ExportMessage = {
 };
 
 export type ExportScope =
-  | { type: "chat"; chat_jid_hash: string; chat_name: string }
+  | {
+      type: "chat";
+      chat_jid_hash: string;
+      /** Display name; a bare phone number is already a SHA-256 hash. */
+      chat_name: string;
+      /** True when chat_name was a bare phone number and is now a hash. */
+      chat_name_masked: boolean;
+    }
   | { type: "month"; month: string };
 
 function toExportMessage(row: Record<string, unknown>): ExportMessage {
@@ -147,7 +167,12 @@ export function buildMarkdownExport(scope: ExportScope, messages: ExportMessage[
     "> Some passcodes and tokens in message text are replaced with `[REDACTED]`. JID fields are SHA-256 hashes, which are pseudonyms; a sender name that is a bare phone number is shown as a SHA-256 hash too. Other sensitive data may remain; review before sharing.",
     "",
   ];
-  if (scope.type === "chat") lines.push(`Chat: ${scope.chat_name}`, "");
+  if (scope.type === "chat") {
+    lines.push(`Chat: ${scope.chat_name}`, "");
+    if (scope.chat_name_masked) {
+      lines.push("> The chat name is a bare phone number; it is shown as its SHA-256 hash.", "");
+    }
+  }
   let day = "";
   for (const m of messages) {
     const d = m.timestamp.slice(0, 10);

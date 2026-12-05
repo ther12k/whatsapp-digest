@@ -52,6 +52,7 @@ const ALLOWED_CALLS = [
   ['GET /messages', 'Messages', 'Incremental cursor + 24h overlap'],
   ['GET /group-info', 'Group info', 'Group metadata and subject'],
   ['GET /participants', 'Participants', 'Senders derived from stored messages'],
+  ['GET /message/:id/download', 'Media download', 'Pulls a stored message’s media; the bytes then come from the gateway’s static route'],
 ];
 const BLOCKED_CALLS = [
   ['POST /send', 'Sending', 'Outbound messages, replies, or reactions'],
@@ -102,8 +103,19 @@ export function SyncJobs() {
 
   const runSync = async () => {
     const res = await live.runSync();
-    if (res.ok) toast('Sync finished', 'Live archive refreshed from GOWA');
-    else if (res.error === 'source_unavailable') toast('Sync paused — source unavailable', res.message);
+    if (res.ok) {
+      // Messages are in; media files continue in a background run on the
+      // server (one source-expired file costs the gateway ~30 s).
+      const media = res.media as { remaining?: number; background?: boolean } | undefined;
+      const remaining = Number(media?.remaining ?? 0);
+      const fetched = Number(res.totalInserted ?? 0);
+      toast(
+        'Sync finished',
+        media?.background === true
+          ? `${fetched} new message${fetched === 1 ? '' : 's'} stored · fetching ${remaining} media file${remaining === 1 ? '' : 's'} in the background`
+          : `${fetched} new message${fetched === 1 ? '' : 's'} stored`,
+      );
+    } else if (res.error === 'source_unavailable') toast('Sync paused — source unavailable', res.message);
     else toast('Sync failed', res.message);
   };
 

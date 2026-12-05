@@ -41,6 +41,7 @@ export function kindLabel(m: Message): string {
   if (m.mediaType === 'document') return 'Document';
   if (m.mediaType === 'image') return 'Image';
   if (m.mediaType === 'video') return 'Video';
+  if (m.mediaType === 'audio' || m.mediaType === 'ptt') return 'Voice note';
   return 'Text';
 }
 

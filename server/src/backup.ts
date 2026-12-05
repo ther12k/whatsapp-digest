@@ -2,15 +2,24 @@
 //
 // A backup is a consistent copy, not a raw file copy of a live WAL
 // database: VACUUM INTO includes committed WAL content and opens
-// cleanly on its own. Media files are NOT inside the .db — the backup
-// run records the media file count and total size in ops_log so a
-// short media restore is detectable. A combined DB + media backup is
-// the intended end state; v1 copies the database only and says so.
+// cleanly on its own.
+//
+// Media files are NOT inside the .db, and for a file WhatsApp no longer
+// serves they are the only copy that will ever exist — so a database-only
+// backup would silently lose them. Each backup therefore also copies the
+// media tree next to the .db as `<same name>-media/`. The order matters:
+// the database snapshot is taken first, the media copy second. A file is
+// always written before its row, so the worst case is an extra file with
+// no row in the snapshot (harmless), never a row with no file.
+//
+// `GET /api/export/backup` still downloads the .db on its own; the media
+// copy stays in BACKUP_DIR on the server and the endpoint says so.
 import type { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AppConfig } from "./config";
 import { nowIso, opsLog } from "./db";
+import { mediaRoot } from "./media";
 
 export interface BackupResult {
   path: string;
@@ -20,6 +29,9 @@ export interface BackupResult {
   /** Media files under data/media at backup time (count, bytes). */
   mediaFiles: number;
   mediaBytes: number;
+  /** Backup-directory copy of the media tree, or null when there are no
+   *  media files. Sibling of `path`, named `<db name>-media`. */
+  mediaPath: string | null;
 }
 
 export function backupFilename(reason: string, at = new Date()): string {
@@ -41,10 +53,20 @@ function uniqueBackupPath(dir: string, filename: string): string {
   return path;
 }
 
-function mediaStats(dbPath: string): { files: number; bytes: number } {
-  // Media lives under <db dir>/media/<chat>/<id>-<filename> (§2.6).
-  // Also honour a MEDIA_DIR env override for deployments.
-  const mediaDir = process.env.MEDIA_DIR ?? join(dbPath, "..", "media");
+/** Same idea for the sibling media directory: never merge into an older
+ *  backup's media tree. */
+function uniqueMediaPath(dbBackupPath: string): string {
+  const base = dbBackupPath.replace(/\.db$/, "") + "-media";
+  let path = base;
+  let n = 2;
+  while (existsSync(path)) {
+    path = `${base}-${n}`;
+    n += 1;
+  }
+  return path;
+}
+
+function mediaStats(mediaDir: string): { files: number; bytes: number } {
   let files = 0;
   let bytes = 0;
   const walk = (dir: string) => {
@@ -79,7 +101,14 @@ export function runBackup(db: Database, config: AppConfig, reason: string): Back
   db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
   db.query("VACUUM INTO ?").run(path);
 
-  const media = mediaStats(config.dbPath);
+  // Media copy AFTER the database snapshot (see the header for why).
+  const sourceMediaDir = mediaRoot(config);
+  const media = mediaStats(sourceMediaDir);
+  let mediaPath: string | null = null;
+  if (media.files > 0) {
+    mediaPath = uniqueMediaPath(path);
+    cpSync(sourceMediaDir, mediaPath, { recursive: true });
+  }
   const result: BackupResult = {
     path,
     filename: path.split("/").pop() ?? filename,
@@ -87,6 +116,7 @@ export function runBackup(db: Database, config: AppConfig, reason: string): Back
     takenAt: nowIso(),
     mediaFiles: media.files,
     mediaBytes: media.bytes,
+    mediaPath,
   };
   opsLog(db, "backup_created", {
     detail: JSON.stringify({
@@ -94,7 +124,8 @@ export function runBackup(db: Database, config: AppConfig, reason: string): Back
       reason,
       media_files: media.files,
       media_bytes: media.bytes,
-      note: "database only; media files are not inside the .db (see §9.2)",
+      media_copy: mediaPath ? mediaPath.split("/").pop() : null,
+      note: "media files are not inside the .db; the media tree is copied next to the backup (see §9.2)",
     }),
   });
   return result;

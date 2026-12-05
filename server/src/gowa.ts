@@ -71,6 +71,10 @@ export interface GowaParticipant {
 }
 
 const FETCH_TIMEOUT_MS = 10_000;
+/** Ceiling for ONE gateway call: longer than the ~30 s the gateway needs
+ *  to report a source-expired file, shorter than a reverse-proxy read
+ *  timeout, so a single file never hangs a request. */
+const MAX_GATEWAY_CALL_MS = 45_000;
 
 function unwrap(body: unknown): unknown {
   if (body !== null && typeof body === "object") {
@@ -263,19 +267,24 @@ export class GowaClient {
    * bytes themselves are served from GOWA's static route, which is
    * behind the same Basic Auth. Two calls, one file.
    *
-   * A 410/403 from WhatsApp means the source no longer lets the gateway
-   * re-upload the original: the file is unrecoverable through GOWA.
-   * That is surfaced as GowaMediaExpired, not a generic failure, so the
-   * app can record it once instead of retrying.
+   * `budgetMs` covers BOTH calls. A file WhatsApp no longer serves makes
+   * the gateway wait a fixed ~30 s for the phone to re-upload it before
+   * answering 410/403, so the first call gets most of the budget; the
+   * second (the byte fetch, fast and local) gets what is left.
+   *
+   * The bytes are always fetched from THIS client's configured base URL.
+   * GOWA reports an absolute `file_url`, but its host is whatever the
+   * gateway was configured with — the credentials here belong to the
+   * configured gateway only, so only the path is taken from the answer.
    */
   async downloadMedia(
     messageId: string,
     chatJid: string,
-    timeoutMs = 60_000,
+    budgetMs = 60_000,
   ): Promise<{ bytes: Uint8Array; filename: string | null; mime: string | null; size: number }> {
+    const startedAt = Date.now();
     const path = `/message/${encodeURIComponent(messageId)}/download?phone=${encodeURIComponent(chatJid)}`;
-    const url = `${this.baseUrl}${path}`;
-    const res = await this.fetchRaw(url, timeoutMs);
+    const res = await this.fetchRaw(`${this.baseUrl}${path}`, Math.min(budgetMs, MAX_GATEWAY_CALL_MS));
     let body: unknown = null;
     try {
       body = await res.json();
@@ -303,11 +312,15 @@ export class GowaClient {
     const filePath = asString(pick(r, "file_path", "filePath", "path"));
     const filename = asString(pick(r, "filename", "file_name", "fileName"));
     const mime = asString(pick(r, "mime", "content_type", "contentType"));
-    const absolute = fileUrl ?? (filePath ? `${this.baseUrl}/${filePath.replace(/^\/+/, "")}` : null);
+    const absolute = this.staticUrl(fileUrl, filePath);
     if (!absolute) {
       throw new GowaUnavailable("GOWA media download returned no file_url or file_path");
     }
-    const fileRes = await this.fetchRaw(absolute, timeoutMs);
+    const remainingMs = budgetMs - (Date.now() - startedAt);
+    if (remainingMs <= 0) {
+      throw new GowaUnavailable("GOWA media download ran out of its time budget");
+    }
+    const fileRes = await this.fetchRaw(absolute, remainingMs);
     if (!fileRes.ok) {
       throw new GowaUnavailable(`GOWA media file answered HTTP ${fileRes.status}`);
     }
@@ -319,6 +332,22 @@ export class GowaClient {
     }
     const bytes = new Uint8Array(await fileRes.arrayBuffer());
     return { bytes, filename, mime, size: bytes.byteLength };
+  }
+
+  /** Resolve the static file to THIS gateway. Only the path is taken
+   *  from GOWA's answer; the host is never trusted with our credentials. */
+  private staticUrl(fileUrl: string | null, filePath: string | null): string | null {
+    if (fileUrl) {
+      try {
+        const u = new URL(fileUrl);
+        if (u.pathname.startsWith("/")) return `${this.baseUrl}${u.pathname}${u.search}`;
+      } catch {
+        // Not an absolute URL (e.g. "/statics/..."): fall through to the path.
+      }
+      if (fileUrl.startsWith("/")) return `${this.baseUrl}${fileUrl}`;
+    }
+    if (filePath) return `${this.baseUrl}/${filePath.replace(/^\/+/, "")}`;
+    return null;
   }
 }
 

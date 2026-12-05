@@ -589,7 +589,7 @@ function Reader(props: {
             <p className="mt-1.5 text-xs leading-relaxed text-ink-3">Exhibits resolve to messages in the local store. Nothing is sent, paired, or changed on WhatsApp.</p>
           </Card>
           <Note>
-            <span className="font-medium text-ink">Real stored messages.</span> All {live.total.all} messages are shown with their real text, sender, and timestamp. {live.media?.counts.downloaded ?? 0} of the {live.total.media} media items have their file stored and openable in the app{live.media && live.media.counts.expired > 0 ? `; ${live.media.counts.expired} expired at the WhatsApp source and cannot be recovered` : ''}.
+            <span className="font-medium text-ink">Real stored messages.</span> All {live.total.all} messages are shown with their real text, sender, and timestamp. {live.media?.counts.downloaded ?? 0} of the {live.total.media} media items have their file stored and openable in the app{live.media && live.media.counts.expired > 0 ? `; ${live.media.counts.expired} expired at the WhatsApp source (manual retry only)` : ''}.
           </Note>
         </div>
       </div>

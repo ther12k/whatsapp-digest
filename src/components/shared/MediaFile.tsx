@@ -1,71 +1,133 @@
 // Media file access in the reader: open the stored file, or download it.
 //
-// The bytes live behind the session (GET /api/media/:id/file), so a plain
-// <img src> cannot load them — every fetch here goes through api.ts with
-// credentials and becomes an object URL. A row whose file is not stored
-// says so honestly instead of showing a broken image:
+// The bytes live behind the session at GET /api/media/:id/file, which is a
+// same-origin route — so the browser attaches the session cookie itself.
+// That is why this file uses plain URLs (an <img src>, a <video src>,
+// window.open, an <a download>) instead of reading bytes in JS: the calls
+// stay synchronous inside the click handler, so no popup blocker or
+// "automatic download" rule can intervene, and a 6 MB video never has to
+// be held in memory. Without a session the same URL answers 401.
+//
+// A row whose file is not stored says so instead of showing a broken image:
 //   'downloaded' → Open / Download
-//   'expired'    → "Source expired" (WhatsApp no longer re-uploads it)
-//   'failed'     → "Download failed" + retry
-//   null/pending → "Not yet downloaded" + fetch button
+//   'failed'     → Retry (every sync and "fetch all" also retries)
+//   'expired'    → WhatsApp refused the original and the gateway then
+//                  timed out waiting for the phone to re-upload it. Manual
+//                  retry only: one attempt costs the gateway ~30 s.
+//   null/pending → Fetch file
+//   voice note   → listed only in v1: no file, no transcription
 import { useEffect, useState } from 'react';
-import { Download, ExternalLink, FileText, Film, Image as ImageIcon, Loader2, RefreshCw, TriangleAlert } from 'lucide-react';
-import { api, ApiError, objectUrlFor } from '@/lib/api';
+import { Download, ExternalLink, FileText, Film, Image as ImageIcon, Loader2, Mic, RefreshCw, TriangleAlert } from 'lucide-react';
+import { mediaFileUrl } from '@/lib/api';
+import { useLive } from '@/lib/live';
+import { useUI } from '@/lib/ui';
 import { Dialog } from '@/components/ui/overlay';
 import { Button } from '@/components/ui/primitives';
 import { fmtBytes, type Message } from '@/data';
 import { cn } from '@/utils/cn';
 
+/** Voice notes (WhatsApp `audio` / `ptt`) are listed only — no file, no transcription. */
+export function isVoiceNote(m: Pick<Message, 'mediaType'>): boolean {
+  return m.mediaType === 'audio' || m.mediaType === 'ptt';
+}
+
 export function mediaStateLabel(m: Message): string {
+  if (isVoiceNote(m)) return 'Voice note · listed only in v1, not transcribed';
   if (m.mediaFetchState === 'downloaded') return 'File stored in the app';
-  if (m.mediaFetchState === 'expired') return 'File expired at the source — not recoverable';
+  if (m.mediaFetchState === 'expired') return 'Expired at the WhatsApp source';
   if (m.mediaFetchState === 'failed') return 'Download failed — retry available';
   return 'File not downloaded yet';
 }
 
 export function canOpenMedia(m: Message): boolean {
-  return m.mediaType !== '' && m.mediaFetchState === 'downloaded';
+  return m.mediaType !== '' && !isVoiceNote(m) && m.mediaFetchState === 'downloaded';
 }
 
-/** Open the stored file inline (image/video preview, PDF in a new tab). */
-export async function openMediaFile(m: Message): Promise<void> {
-  if (!canOpenMedia(m)) throw new ApiError(404, 'No stored file for this media item.');
-  const { url } = await objectUrlFor(`/api/media/${encodeURIComponent(m.gid)}/file`);
-  window.open(url, '_blank', 'noopener,noreferrer');
+/** Open inline in a new tab (image, video, PDF). Synchronous on purpose. */
+export function openMediaFile(m: Message): void {
+  if (!canOpenMedia(m)) return;
+  window.open(mediaFileUrl(m.gid), '_blank', 'noopener,noreferrer');
 }
 
-export async function downloadMediaFile(m: Message): Promise<string> {
-  if (!canOpenMedia(m)) throw new ApiError(404, 'No stored file for this media item.');
-  return api.downloadMedia(m.gid, m.filename || `${m.gid}`);
+/** Save the original file. A same-origin anchor with `download` keeps the
+ *  click's user gesture. */
+export function downloadMediaFile(m: Message): void {
+  if (!canOpenMedia(m)) return;
+  const a = document.createElement('a');
+  a.href = mediaFileUrl(m.gid, true);
+  a.download = m.filename || m.gid;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
-/** One media row in the chat reader: icon, name, size, state, actions. */
-export function MediaFileCard({ m, compact = false }: { m: Message; compact?: boolean }) {
-  const [busy, setBusy] = useState<'open' | 'download' | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const open = canOpenMedia(m);
-  const Icon = m.mediaType === 'image' ? ImageIcon : m.mediaType === 'video' ? Film : FileText;
+const actionClass =
+  'inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:border-primary/40 hover:text-primary-ink disabled:cursor-not-allowed disabled:opacity-60';
 
-  const run = async (kind: 'open' | 'download') => {
-    setBusy(kind);
-    setError(null);
+/** Fetch (or retry) exactly one file. Synchronous server-side and bounded,
+ *  so it answers well inside the reverse-proxy timeout. */
+export function FetchMediaButton({ m, label = 'Fetch file' }: { m: Message; label?: string }) {
+  const live = useLive();
+  const { toast } = useUI();
+  const [busy, setBusy] = useState(false);
+  const disabled = busy || live.media?.storage_enabled === false;
+
+  const run = async () => {
+    setBusy(true);
     try {
-      if (kind === 'open') await openMediaFile(m);
-      else await downloadMediaFile(m);
+      const r = await live.fetchMediaOne(m.gid);
+      if (r.state === 'downloaded') toast('File stored', 'The file is now stored in the app. Open or download it from the message.');
+      else if (r.state === 'expired') {
+        toast('Expired at the source', 'The gateway could not get WhatsApp to re-upload this file. Retry when the phone is back online.');
+      } else toast('File not fetched', r.message ?? r.error ?? 'The gateway did not return the file.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'File unavailable.');
+      toast('File not fetched', err instanceof Error ? err.message : 'The gateway did not return the file.');
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   };
 
   return (
-    <div
-      className={cn(
-        'mt-1.5 flex items-start gap-2.5 rounded-xl border border-line bg-card-2/80 px-3 py-2.5',
-        compact && 'mt-0',
-      )}
-    >
+    <button type="button" onClick={() => void run()} disabled={disabled} className={actionClass}>
+      {busy ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />}
+      {busy ? 'Fetching…' : label}
+    </button>
+  );
+}
+
+/** The actions that make sense for one row's current state. */
+export function MediaActions({ m, refreshKey }: { m: Message; refreshKey?: string }) {
+  const live = useLive();
+  if (isVoiceNote(m)) return null;
+  const open = canOpenMedia(m);
+  if (open) {
+    return (
+      <span className="mt-1.5 flex flex-wrap items-center gap-1.5" key={refreshKey}>
+        <button type="button" onClick={() => openMediaFile(m)} className={actionClass}>
+          <ExternalLink size={11} /> Open
+        </button>
+        <button type="button" onClick={() => downloadMediaFile(m)} className={actionClass}>
+          <Download size={11} /> Download
+        </button>
+      </span>
+    );
+  }
+  if (live.media?.storage_enabled === false) {
+    return <span className="mt-1 block text-[11px] text-ink-3">Media storage is off — Settings → Privacy.</span>;
+  }
+  return (
+    <span className="mt-1.5 flex flex-wrap items-center gap-1.5" key={refreshKey}>
+      <FetchMediaButton m={m} label={m.mediaFetchState === 'expired' || m.mediaFetchState === 'failed' ? 'Retry' : 'Fetch file'} />
+    </span>
+  );
+}
+
+/** One media row in the chat reader: icon, name, size, state, actions. */
+export function MediaFileCard({ m, showActions = true }: { m: Message; showActions?: boolean }) {
+  const Icon = isVoiceNote(m) ? Mic : m.mediaType === 'image' ? ImageIcon : m.mediaType === 'video' ? Film : FileText;
+  return (
+    <div className="mt-1.5 flex items-start gap-2.5 rounded-xl border border-line bg-card-2/80 px-3 py-2.5">
       <span className="mt-0.5 text-primary">
         <Icon size={16} />
       </span>
@@ -74,148 +136,89 @@ export function MediaFileCard({ m, compact = false }: { m: Message; compact?: bo
         <span className="mt-0.5 block text-[11px] leading-relaxed text-ink-3">
           {mediaStateLabel(m)} · {fmtBytes(m.fileLength)}
         </span>
-        {error && (
-          <span className="mt-1 flex items-center gap-1 text-[11px] text-bad">
-            <TriangleAlert size={11} /> {error}
-          </span>
-        )}
-        {(open || m.mediaFetchState === 'failed') && (
-          <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            {open && (
-              <button
-                type="button"
-                onClick={() => void run('open')}
-                disabled={busy !== null}
-                className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:border-primary/40 hover:text-primary-ink disabled:opacity-60"
-              >
-                {busy === 'open' ? <Loader2 size={11} className="spin" /> : <ExternalLink size={11} />} Open
-              </button>
-            )}
-            {open && (
-              <button
-                type="button"
-                onClick={() => void run('download')}
-                disabled={busy !== null}
-                className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:border-primary/40 hover:text-primary-ink disabled:opacity-60"
-              >
-                {busy === 'download' ? <Loader2 size={11} className="spin" /> : <Download size={11} />} Download
-              </button>
-            )}
-            {m.mediaFetchState === 'failed' && <RetryFetch messageId={m.gid} />}
-          </span>
-        )}
+        {/* Inside the lightbox the footer owns the actions; the card is details. */}
+        {showActions && <MediaActions m={m} refreshKey={m.mediaFetchState ?? 'none'} />}
       </span>
     </div>
   );
 }
 
-/** Ask the server to retry downloading one media file. */
-function RetryFetch({ messageId }: { messageId: string }) {
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState<string | null>(null);
-  return (
-    <span className="inline-flex items-center gap-1.5">
-      <button
-        type="button"
-        disabled={busy}
-        onClick={async () => {
-          setBusy(true);
-          setMsg(null);
-          try {
-            const r = await api.mediaFetch();
-            setMsg(r.downloaded > 0 ? 'Stored.' : 'Still unavailable at the source.');
-            if (r.downloaded > 0) window.setTimeout(() => window.location.reload(), 600);
-          } catch (err) {
-            setMsg(err instanceof Error ? err.message : 'Retry failed.');
-          } finally {
-            setBusy(false);
-          }
-        }}
-        className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:border-primary/40 hover:text-primary-ink disabled:opacity-60"
-      >
-        {busy ? <Loader2 size={11} className="spin" /> : <RefreshCw size={11} />} Retry
-      </button>
-      {msg && <span className="text-[10px] text-ink-3">{msg}</span>}
-      <span className="sr-only">{messageId}</span>
-    </span>
-  );
-}
+/** Lightbox for one media item. Reads the message from the live index by id,
+ *  so a fetch started from here updates what is shown without reopening. */
+export function MediaLightbox({ gid, onClose }: { gid: string; onClose: () => void }) {
+  const live = useLive();
+  const m = live.messageIndex.get(gid);
+  const item = live.media?.items.find((i) => i.message_id === gid);
+  // Two different failures look alike in the DOM: the bytes are gone
+  // (storage problem, a sync will re-fetch) or the browser cannot decode
+  // them (file is whatever WhatsApp stored). Probe the URL to tell them
+  // apart instead of blaming storage for a codec.
+  const [failure, setFailure] = useState<'none' | 'unreadable' | 'undecodable'>('none');
+  useEffect(() => setFailure('none'), [gid]);
+  const onMediaError = () => {
+    void fetch(mediaFileUrl(gid), { credentials: 'include' })
+      .then((r) => setFailure(r.ok ? 'undecodable' : 'unreadable'))
+      .catch(() => setFailure('unreadable'));
+  };
 
-/** Lightbox for one media item: the real file, or the honest reason it
- *  cannot be shown. Images and videos render inline; documents get the
- *  file card with Open/Download. */
-export function MediaLightbox({ m, onClose }: { m: Message; onClose: () => void }) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const state = m.mediaFetchState;
-
-  useEffect(() => {
-    if (state !== 'downloaded') {
-      setLoading(false);
-      return;
+  if (!m) return null;
+  const open = canOpenMedia(m);
+  const voice = isVoiceNote(m);
+  const explain = (() => {
+    if (voice) return 'Voice notes are listed only in v1 — no file is fetched and nothing is transcribed.';
+    if (open) return null;
+    if (m.mediaFetchState === 'expired') {
+      return 'WhatsApp no longer serves the original, and the gateway timed out waiting for the phone to re-upload it. No file is stored. Retry when the phone is back online.';
     }
-    let revoke: (() => void) | null = null;
-    let cancelled = false;
-    objectUrlFor(`/api/media/${encodeURIComponent(m.gid)}/file`)
-      .then((r) => {
-        if (cancelled) {
-          r.revoke();
-          return;
-        }
-        revoke = r.revoke;
-        setUrl(r.url);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'File unavailable.');
-          setLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-      revoke?.();
-    };
-  }, [m.gid, state]);
+    if (m.mediaFetchState === 'failed') {
+      return item?.error
+        ? `The last download attempt failed: ${item.error}`
+        : 'The last download attempt failed. Retry fetches this one file.';
+    }
+    return live.media?.storage_enabled === false
+      ? 'Media storage is off — Settings → Privacy → Store media bodies.'
+      : 'This file has not been downloaded yet. Fetch it here, or run a sync.';
+  })();
 
   return (
     <Dialog open onClose={onClose} title={m.filename || 'Media file'} subtitle={`${mediaStateLabel(m)} · ${fmtBytes(m.fileLength)}`} width={720}>
       <div className="space-y-3">
-        {loading && (
-          <div className="flex items-center gap-2 text-sm text-ink-2">
-            <Loader2 size={14} className="spin" /> Loading file…
+        {open && m.mediaType === 'image' && (
+          <img
+            src={mediaFileUrl(gid)}
+            alt={m.filename || 'Stored image'}
+            onError={onMediaError}
+            className={cn('max-h-[62vh] w-full rounded-xl border border-line object-contain', failure !== 'none' && 'hidden')}
+          />
+        )}
+        {open && m.mediaType === 'video' && (
+          <video src={mediaFileUrl(gid)} controls onError={onMediaError} className={cn('max-h-[62vh] w-full rounded-xl border border-line bg-black', failure !== 'none' && 'hidden')} />
+        )}
+        {failure !== 'none' && (
+          <div className="flex items-start gap-2 rounded-xl border border-bad/30 bg-bad/8 px-4 py-3 text-sm text-ink">
+            <TriangleAlert size={14} className="mt-0.5 shrink-0 text-bad" />
+            {failure === 'unreadable'
+              ? 'The row says this file is stored, but the server could not read it. It is counted as missing and a sync will fetch it again.'
+              : 'The stored file cannot be previewed in this browser (the format or codec is not supported here). Download it to open it with a local app.'}
           </div>
         )}
-        {error && (
-          <div className="rounded-xl border border-bad/30 bg-bad/8 px-4 py-3 text-sm text-ink">
-            <TriangleAlert size={14} className="mr-1.5 inline text-bad" />
-            {error}
-          </div>
+        {!open && (
+          <div className="rounded-xl border border-dashed border-line-strong bg-card-2 px-4 py-5 text-sm leading-relaxed text-ink-2">{explain}</div>
         )}
-        {url && m.mediaType === 'image' && (
-          <img src={url} alt={m.filename || 'Stored image'} className="max-h-[62vh] w-full rounded-xl border border-line object-contain" />
-        )}
-        {url && m.mediaType === 'video' && (
-          <video src={url} controls className="max-h-[62vh] w-full rounded-xl border border-line bg-black" />
-        )}
-        {!url && !loading && m.mediaType !== 'image' && m.mediaType !== 'video' && (
-          <div className="rounded-xl border border-dashed border-line-strong bg-card-2 px-4 py-5 text-sm leading-relaxed text-ink-2">
-            {state === 'downloaded'
-              ? 'Document stored in the app. Use Download to save the original file.'
-              : state === 'expired'
-                ? 'WhatsApp no longer lets the gateway re-upload this file, so it cannot be recovered. The message metadata is kept; no file is stored.'
-                : state === 'failed'
-                  ? 'The last download attempt failed. Use Retry in the message card.'
-                  : 'This file has not been downloaded yet. Run a sync to fetch it.'}
-          </div>
-        )}
-        <MediaFileCard m={m} compact />
-        <div className="flex justify-end gap-2 pt-1">
-          {canOpenMedia(m) && (
-            <Button size="sm" icon={<Download size={13} />} onClick={() => void downloadMediaFile(m).catch(() => undefined)}>
-              Download
-            </Button>
+        {/* When a file is stored, the footer owns Open/Download so they are
+            not rendered twice. When it is not, the card keeps its single
+            action (Fetch file / Retry) — that is the only way out. */}
+        <MediaFileCard m={m} showActions={!open} />
+        <div className="flex flex-wrap justify-end gap-2 pt-1">
+          {open && (
+            <>
+              <Button size="sm" icon={<ExternalLink size={13} />} onClick={() => openMediaFile(m)}>
+                Open
+              </Button>
+              <Button size="sm" icon={<Download size={13} />} onClick={() => downloadMediaFile(m)}>
+                Download
+              </Button>
+            </>
           )}
           <Button size="sm" onClick={onClose}>
             Close
