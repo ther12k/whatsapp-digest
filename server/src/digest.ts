@@ -453,8 +453,16 @@ export async function generateDigest(
   }[] = [];
   const recordCall = (role: ModelRole, result: LlmResult) => {
     if (result.ok) {
+      // The failures that preceded this answer (rate-limited orchestrator,
+      // then the fallback that worked) come with it and are logged too.
+      for (const a of result.attempts) {
+        callLog.push({
+          role, provider: a.provider, model: a.model, ok: false, status: a.status, error: a.error,
+          prompt_tokens: null, completion_tokens: null,
+        });
+      }
       callLog.push({
-        role, provider: result.provider, model: result.model, ok: true, status: 200, error: null,
+        role, provider: result.provider, model: result.model, ok: true, status: result.status, error: null,
         prompt_tokens: result.promptTokens, completion_tokens: result.completionTokens,
       });
     } else {
@@ -524,7 +532,12 @@ export async function generateDigest(
         ].join("\n"),
       },
     ]);
-    if (!answer.ok) return fail("model_unavailable", answer.error);
+    if (!answer.ok) {
+      // Log the failed attempts too: a failed run must say what was tried,
+      // not store an empty attempt list.
+      recordCall("primary", answer);
+      return fail("model_unavailable", answer.error);
+    }
     recordCall("primary", answer);
     addUsage(answer.promptTokens, answer.completionTokens);
     lastModel = answer.model;
@@ -561,7 +574,10 @@ export async function generateDigest(
         ],
         "submodel",
       );
-      if (!answer.ok) return fail("model_unavailable", `chunk ${chunkIndex}: ${answer.error}`);
+      if (!answer.ok) {
+        recordCall("submodel", answer);
+        return fail("model_unavailable", `chunk ${chunkIndex}: ${answer.error}`);
+      }
       recordCall("submodel", answer);
       addUsage(answer.promptTokens, answer.completionTokens);
       lastModel = answer.model;
@@ -594,7 +610,10 @@ export async function generateDigest(
         ].join("\n"),
       },
     ]);
-    if (!answer.ok) return fail("model_unavailable", `synthesis: ${answer.error}`);
+    if (!answer.ok) {
+      recordCall("primary", answer);
+      return fail("model_unavailable", `synthesis: ${answer.error}`);
+    }
     recordCall("primary", answer);
     addUsage(answer.promptTokens, answer.completionTokens);
     lastModel = answer.model;
@@ -799,8 +818,11 @@ export function digestMarkdownExport(
     lines.push("> The chat name is a bare phone number; it is shown as its SHA-256 hash.", "");
   }
   for (const s of sections) {
-    lines.push(`## ${String(s.position).padStart(2, "0")} ${s.heading}`, "");
-    lines.push(s.body_md, "");
+    // Headings and bodies are model prose too: run them through the same
+    // masking as exhibit excerpts, or a labelled secret copied into the
+    // summary would export unmasked.
+    lines.push(`## ${String(s.position).padStart(2, "0")} ${opts.mask(s.heading) ?? s.heading}`, "");
+    lines.push(opts.mask(s.body_md) ?? s.body_md, "");
   }
   lines.push("## Exhibits", "");
   const seen = new Set<string>();
@@ -825,8 +847,11 @@ export function digestMarkdownExport(
     }
   }
   lines.push("");
+  // A chat name with no ASCII letters or digits would leave an empty
+  // filename stem; fall back to the period so the name is never bare.
+  const stem = (chatName.value || "").replace(/[^a-zA-Z0-9]+/g, "").slice(0, 24) || `chat-${win.period_start}`;
   return {
-    filename: `digest-${win.period_start}-${(chatName.value || "chat").replace(/[^a-zA-Z0-9]+/g, "").slice(0, 12)}.md`,
+    filename: `digest-${win.period_start}-${stem}.md`,
     markdown: lines.join("\n"),
   };
 }

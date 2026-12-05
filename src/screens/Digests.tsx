@@ -373,7 +373,13 @@ function ListView({
                 </h2>
                 <p className="mt-2 text-[14px] leading-relaxed text-ink-2">
                   {hasDigest
-                    ? `${chatLabel} · ${row!.sections} section(s) citing ${row!.citations} stored message(s), written by ${row!.model ?? 'an unrecorded model'}.`
+                    ? `${chatLabel} · ${row!.sections} section(s) citing ${row!.citations} stored message(s), written by ${row!.model ?? 'an unrecorded model'}` +
+                      // A chunked month's facts came from chunk summaries that
+                      // another model may have written; say so rather than
+                      // attributing the whole digest to the synthesis model.
+                      (row!.chunk_summaries > 0
+                        ? ` from ${row!.chunk_summaries} chunk summaries written by ${row!.chunk_models.join(', ') || 'an unrecorded model'}.`
+                        : '.')
                     : `No digest has been generated for ${chatLabel} in ${period}.`}
                 </p>
                 <div className="mt-4 flex flex-wrap gap-1.5">
@@ -624,7 +630,18 @@ function Reader(props: {
         <Cell label={`Window · ${tz}`} value={d.windowRange} />
         <Cell label="Messages in index" value={`${onFile} stored`} sub={`${d.citationCount} cited by this digest`} />
         <Cell label="Coverage starts" value={d.coverageStarts} />
-        <Cell label="Digest status" value={sealed ? 'Sealed' : 'Open'} sub={d.model ? `written by ${d.model}` : 'no model recorded'} />
+        <Cell
+          label="Digest status"
+          value={sealed ? 'Sealed' : 'Open'}
+          sub={
+            d.model
+              ? `synthesised by ${d.model}` +
+                (d.chunkSummaries > 0
+                  ? ` from ${d.chunkSummaries} chunk summaries by ${d.chunkModels.join(', ') || 'an unrecorded model'}`
+                  : '')
+              : 'no model recorded'
+          }
+        />
         <Cell label="Last rebuilt" value={d.lastRebuilt} sub={d.provider ? `provider ${d.provider}` : 'provenance not recorded'} />
       </Card>
 

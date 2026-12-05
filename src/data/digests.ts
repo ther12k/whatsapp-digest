@@ -44,6 +44,10 @@ export type Digest = {
   /** Which model answered, straight from model_provenance. */
   model: string | null;
   provider: string | null;
+  /** For a chunked month: how many chunk summaries fed the digest, and
+   *  which model(s) wrote them. 0 for a single-call month. */
+  chunkSummaries: number;
+  chunkModels: string[];
   generatedAt: string | null;
   messageCount: number;
   citationCount: number;
@@ -171,6 +175,10 @@ export function digestFromApi(
     coverage: { daysInMonth: total, storedDays: opts.storedDays.length, gapDays, firstWeekday: firstWeekday(period) },
     sections,
     model: detail?.provenance?.model ?? month.model,
+    // A chunked month's stored text was synthesised from chunk summaries;
+    // the reader names both so the whole digest is not attributed to one model.
+    chunkSummaries: month.chunk_summaries ?? 0,
+    chunkModels: month.chunk_models ?? [],
     provider: detail?.provenance?.provider ?? month.provider,
     generatedAt: detail?.provenance?.generated_at ?? month.generated_at,
     messageCount: month.message_count,

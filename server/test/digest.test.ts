@@ -62,7 +62,7 @@ function stubAnswers(text: string) {
 async function setSettings(patch: Record<string, unknown>) {
   const { res, json } = await req("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
   expect(res.status).toBe(200);
-  return json as { settings: Record<string, unknown>; ignored: string[] };
+  return json as { settings: Record<string, unknown>; ignored: string[]; rejected: { key: string; reason: string }[] };
 }
 
 /** Wait for a background run to finish (the UI polls /api/digests the same way). */
@@ -181,7 +181,8 @@ describe("digest generation is refused until it is deliberately configured", () 
 
   test("a key-shaped value is rejected by the settings API, never stored", async () => {
     const json = await setSettings({ digestApiBaseUrl: "sk-live-abcdefghijklmnopqrstuvwxyz0123456789" });
-    expect(json.ignored).toContain("digestApiBaseUrl");
+    expect(json.rejected.map((r) => r.key)).toContain("digestApiBaseUrl");
+    expect(json.ignored).not.toContain("digestApiBaseUrl");
     const stored = db.query("SELECT value FROM app_settings WHERE key = 'digestApiBaseUrl'").get() as
       | { value: string }
       | null;
@@ -489,6 +490,34 @@ describe("stored digest surfaces: export, citation index, index-only listing", (
     expect(index["synthetic-group-01"]?.[0]).toMatchObject({ code: "E-1", period: "2024-11" });
     // A message nothing cites is absent rather than present-but-empty.
     expect(index["synthetic-group-02"]).toBeUndefined();
+  });
+
+  test("digest prose is masked in the Markdown export, not just exhibit excerpts", async () => {
+    // A model that copies a labelled secret from the messages into its own
+    // summary must not have it exported: headings and bodies go through
+    // the same mask as exhibit text. A dedicated chat, so no earlier test's
+    // window for the shared fixture months is in the way.
+    const PROSE_JID = "synthetic-prose@g.us";
+    db.query("INSERT INTO chats (jid, name, is_group, backfill_done) VALUES (?, ?, 1, 1)").run(PROSE_JID, "Synthetic prose group");
+    db.query(
+      `INSERT INTO messages (id, chat_jid, sender_jid, sender_name, timestamp, content, media_type, source_account)
+       VALUES (?, ?, ?, ?, ?, ?, '', 'Synthetic account')`,
+    ).run("synthetic-prose-01", PROSE_JID, "synthetic-alice@s.whatsapp.net", "Synthetic Alice", "2023-11-02T09:00:00+07:00", "Synthetic prose month note.");
+    stubAnswers("## Lease passcode: SYNTHETIC-SECRET-123\n\nInvite to be sent.\n\nA synthetic fact [M1].");
+    const result = await generateDigest(db, testConfig(dir), PROSE_JID, "2023-11");
+    expect(result.ok).toBe(true);
+    const exported = await req(`/api/digests/${result.windowId}?format=md&bodies=1`);
+    expect(exported.res.status).toBe(200);
+    expect(exported.text).not.toContain("SYNTHETIC-SECRET-123");
+    expect(exported.text).toContain("[REDACTED]");
+    db.query("DELETE FROM chunk_summaries WHERE window_id = ?").run(result.windowId!);
+    db.query("DELETE FROM digest_citations WHERE section_id IN (SELECT id FROM digest_sections WHERE window_id = ?)").run(result.windowId!);
+    db.query("DELETE FROM digest_sections WHERE window_id = ?").run(result.windowId!);
+    db.query("DELETE FROM model_provenance WHERE window_id = ?").run(result.windowId!);
+    db.query("DELETE FROM digest_windows WHERE id = ?").run(result.windowId!);
+    db.query("DELETE FROM digest_jobs WHERE id = ?").run(result.jobId);
+    db.query("DELETE FROM messages WHERE chat_jid = ?").run(PROSE_JID);
+    db.query("DELETE FROM chats WHERE jid = ?").run(PROSE_JID);
   });
 
   test("Markdown export is built from stored rows and obeys the bodies flag", async () => {

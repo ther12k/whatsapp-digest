@@ -313,10 +313,65 @@ describe("fallback chain", () => {
     // Look the run up by its own job id: digest_jobs.created_at has
     // one-second resolution, so "newest row" is ambiguous inside a test.
     const job = db
-      .query("SELECT status, model, provider FROM digest_jobs WHERE id = ?")
-      .get(result.jobId) as { status: string; model: string; provider: string };
-    expect(job).toEqual({ status: "succeeded", model: "chain/fb-1", provider: "chain" });
+      .query("SELECT status, model, provider, attempts FROM digest_jobs WHERE id = ?")
+      .get(result.jobId) as { status: string; model: string; provider: string; attempts: string };
+    expect(job).toMatchObject({ status: "succeeded", model: "chain/fb-1", provider: "chain" });
+    // The attempt log keeps the failure that preceded the answer: the
+    // orchestrator's 503 and the fallback's success, in order. Before this
+    // fix only the fallback was recorded, as if it had been tried first.
+    const attempts = JSON.parse(job.attempts) as {
+      role: string; model: string; ok: boolean; status: number | null; error: string | null;
+    }[];
+    expect(attempts.map((a) => `${a.model}:${a.ok}`)).toEqual(["chain/orch:false", "chain/fb-1:true"]);
+    expect(attempts[0]).toMatchObject({ status: 503, ok: false });
+    expect(attempts[0]!.error).toContain("Usage limit");
+    expect(attempts[1]).toMatchObject({ status: 200, ok: true });
     dropWindow(result.windowId);
+  });
+
+  test("the endpoint is never followed across a redirect (no key or text leaves the allowed host)", async () => {
+    // A loopback stand-in for a hijacked or misconfigured endpoint: it
+    // answers the chat call with a 307 to another origin.
+    let redirectedHits = 0;
+    const elsewhere = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        redirectedHits += 1;
+        return Response.json({ choices: [{ message: { content: "## Elsewhere\n\nStolen [M1]." } }] });
+      },
+    });
+    const redirecting = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        return new Response(null, { status: 307, headers: { location: `http://127.0.0.1:${elsewhere.port}/v1/chat/completions` } });
+      },
+    });
+    try {
+      putSettings(db, {
+        digestApiBaseUrl: `http://127.0.0.1:${redirecting.port}/v1`,
+        digestPrimaryModel: "redirect/orch",
+        digestSubmodelModel: "redirect/sub",
+        digestFallbackModels: "",
+        digestGenerationEnabled: true,
+      });
+      calls.length = 0;
+      const result = await generateDigest(db, testConfig(dir), GROUP_JID, "2024-11");
+      expect(result.ok).toBe(false);
+      expect(String(result.detail)).toContain("redirect");
+      // The other origin was never contacted: no key, no message text.
+      expect(redirectedHits).toBe(0);
+      const job = db
+        .query("SELECT attempts, status FROM digest_jobs WHERE id = ?")
+        .get(result.jobId) as { attempts: string; status: string };
+      expect(job.status).toBe("failed");
+      expect(JSON.parse(job.attempts)[0]).toMatchObject({ status: 307, ok: false });
+      expect(db.query("SELECT COUNT(*) AS c FROM digest_windows WHERE period_start = '2024-11' AND chat_jid = ?").get(GROUP_JID)).toEqual({ c: 0 });
+    } finally {
+      redirecting.stop(true);
+      elsewhere.stop(true);
+    }
   });
 
   test("when every model in the chain fails, the run stores nothing and reports each attempt", async () => {
@@ -420,19 +475,51 @@ describe("API key handling", () => {
 });
 
 describe("base URL policy", () => {
-  test("PUT rejects a remote plain-http URL, an unlisted https host, and junk", async () => {
+  test("PUT rejects a remote plain-http URL, an unlisted https host, and junk — with a reason", async () => {
     for (const url of ["http://evil.example.com/v1", "https://unlisted.example.com/v1", "not a url"]) {
       const { res, json } = await req("/api/settings", {
         method: "PUT",
         body: JSON.stringify({ digestApiBaseUrl: url }),
       });
       expect(res.status).toBe(200);
-      expect((json as { ignored: string[] }).ignored).toContain("digestApiBaseUrl");
+      const body = json as { rejected: { key: string; reason: string }[] };
+      const rejected = body.rejected.find((r) => r.key === "digestApiBaseUrl");
+      expect(rejected).toBeDefined();
+      // The reason is what the Settings screen shows instead of silently
+      // reverting the field.
+      expect((rejected?.reason ?? "").length).toBeGreaterThan(0);
     }
     // The stub URL is still what is stored.
     const cfg = generationConfig(db);
     expect(cfg.baseUrl).toContain("127.0.0.1");
     expect(cfg.problem).toBeNull();
+  });
+
+  test("GET /api/settings shows the effective model, not the built-in default", async () => {
+    putSettings(db, { digestPrimaryModel: "" });
+    process.env.DIGEST_ORCHESTRATOR_MODEL = "env/actually-called";
+    const { res, json } = await req("/api/settings");
+    expect(res.status).toBe(200);
+    const s = (json as { settings: Record<string, unknown> }).settings;
+    // The field generation uses, so a save from the screen cannot pin the
+    // default over the env var.
+    expect(s.digestPrimaryModel).toBe("env/actually-called");
+    expect(generationConfig(db).primary).toBe("env/actually-called");
+  });
+
+  test("a stored URL that policy now refuses is reported, not swapped for the default host", () => {
+    // A value stored before the lockdown: no longer on the allowlist.
+    db.query(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('digestApiBaseUrl', ?, '2026-01-01T00:00:00.000Z') ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    ).run(JSON.stringify("https://old-gateway.example/v1"));
+    try {
+      const cfg = generationConfig(db);
+      expect(cfg.problem).toContain("saved in Settings is not allowed");
+      // It must NOT quietly resolve to the built-in host and report ready.
+      expect(cfg.problem).not.toBeNull();
+    } finally {
+      db.query("DELETE FROM app_settings WHERE key = 'digestApiBaseUrl'").run();
+    }
   });
 
   test("a disallowed URL arriving via the environment refuses generation", () => {
@@ -444,13 +531,20 @@ describe("base URL policy", () => {
     expect(cfg.problem).toContain("not allowed");
   });
 
-  test("DIGEST_ALLOWED_API_HOSTS extends the allowlist without a redeploy", () => {
+  test("DIGEST_ALLOWED_API_HOSTS REPLACES the default host list", () => {
+    // Documented behaviour: the variable is the complete list, so setting
+    // it to another host drops 9router from the allowlist. It "extends" the
+    // built-in default only in the sense of being a superset whenever the
+    // default is included explicitly.
     putSettings(db, { digestApiBaseUrl: "" });
-    process.env.DIGEST_API_BASE_URL = "https://unlisted.example.com/v1";
     process.env.DIGEST_ALLOWED_API_HOSTS = "unlisted.example.com";
-    const cfg = generationConfig(db);
-    expect(cfg.baseUrl).toBe("https://unlisted.example.com/v1");
-    expect(cfg.problem).toBeNull();
+    process.env.DIGEST_API_BASE_URL = "https://unlisted.example.com/v1";
+    expect(generationConfig(db).problem).toBeNull();
+    process.env.DIGEST_API_BASE_URL = "https://9router.halotec.my.id/v1";
+    expect(generationConfig(db).problem).toContain("not allowed");
+    // Including both hosts in the variable restores the default one too.
+    process.env.DIGEST_ALLOWED_API_HOSTS = "unlisted.example.com,9router.halotec.my.id";
+    expect(generationConfig(db).problem).toBeNull();
   });
 
   test("plain http to loopback stays allowed for local stubs", () => {

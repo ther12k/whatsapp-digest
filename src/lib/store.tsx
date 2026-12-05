@@ -39,11 +39,13 @@ type State = {
   settingsLoaded: boolean;
   /** Last server save failure, if any. */
   settingsError: string | null;
+  /** One line per key the server refused, with the reason. */
+  settingsRejected: string[];
 };
 
 type Action =
   | { type: 'SETTINGS'; patch: Partial<Settings> }
-  | { type: 'SAVE'; saved: Settings }
+  | { type: 'SAVE'; saved: Settings; rejected: string[] }
   | { type: 'LOAD'; saved: Settings }
   | { type: 'SAVE_ERROR'; error: string }
   | { type: 'DISCARD' };
@@ -62,6 +64,7 @@ function init(): State {
     saved: DEFAULT_SETTINGS,
     settingsLoaded: false,
     settingsError: null,
+    settingsRejected: [],
     digest: { nov: { version: 'not generated' }, dec: { version: 'not generated', covered: 0, onFile: 15, chunks: 0 } },
   };
 }
@@ -71,13 +74,13 @@ function reducer(s: State, a: Action): State {
     case 'SETTINGS':
       return { ...s, settings: { ...s.settings, ...a.patch } };
     case 'SAVE':
-      return { ...s, saved: a.saved, settings: a.saved, settingsError: null };
+      return { ...s, saved: a.saved, settings: a.saved, settingsError: null, settingsRejected: a.rejected };
     case 'LOAD':
-      return { ...s, saved: a.saved, settings: a.saved, settingsLoaded: true, settingsError: null };
+      return { ...s, saved: a.saved, settings: a.saved, settingsLoaded: true, settingsError: null, settingsRejected: [] };
     case 'SAVE_ERROR':
       return { ...s, settingsError: a.error };
     case 'DISCARD':
-      return { ...s, settings: s.saved };
+      return { ...s, settings: s.saved, settingsRejected: [] };
     default:
       return s;
   }
@@ -127,8 +130,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       updateSettings: (patch) => dispatch({ type: 'SETTINGS', patch }),
       save: async () => {
         try {
-          const res = await api.saveSettings(s.settings as unknown as Record<string, string | number | boolean>);
-          dispatch({ type: 'SAVE', saved: { ...DEFAULT_SETTINGS, ...(res.settings as Partial<Settings>) } });
+          // Send ONLY what changed. PUT stores exactly the keys it receives,
+          // so sending the whole object used to save the digest fields at
+          // whatever the form displayed — silently pinning the built-in
+          // defaults (or a stale value) over a matching DIGEST_* env var.
+          const patch: Record<string, string | number | boolean> = {};
+          for (const key of Object.keys(s.settings) as (keyof Settings)[]) {
+            if (JSON.stringify(s.settings[key]) !== JSON.stringify(s.saved[key])) {
+              patch[key] = s.settings[key] as string | number | boolean;
+            }
+          }
+          if (Object.keys(patch).length === 0) {
+            dispatch({ type: 'SAVE', saved: s.saved, rejected: [] });
+            return true;
+          }
+          const res = await api.saveSettings(patch);
+          const rejected = (res.rejected ?? []).map((r) => `${r.key}: ${r.reason}`);
+          dispatch({ type: 'SAVE', saved: { ...DEFAULT_SETTINGS, ...(res.settings as Partial<Settings>) }, rejected });
           return true;
         } catch (err) {
           dispatch({ type: 'SAVE_ERROR', error: err instanceof Error ? err.message : 'Could not save settings.' });

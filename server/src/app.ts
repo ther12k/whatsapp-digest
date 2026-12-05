@@ -65,7 +65,7 @@ import {
   maskSecrets,
   parseMonthParam,
 } from "./export";
-import { getSettings, putSettings } from "./settings";
+import { effectiveSettings, getSettings, putSettings } from "./settings";
 import {
   digestMarkdownExport,
   digestProblem,
@@ -596,6 +596,16 @@ export function createApp(config: AppConfig, db: Database) {
                 // A window row without a section is not a digest: report it
                 // as not generated rather than as an empty summary.
                 const hasDigest = w !== undefined && Number(w.section_count) > 0;
+                // A chunked month also has per-chunk summaries, possibly
+                // written by a different model than the synthesis pass.
+                const chunkModels = hasDigest
+                  ? (db
+                      .query(
+                        `SELECT model, COUNT(*) AS n FROM chunk_summaries
+                         WHERE window_id = ? AND model IS NOT NULL GROUP BY model ORDER BY n DESC`,
+                      )
+                      .all(String(w!.id)) as { model: string; n: number }[])
+                  : [];
                 const headings = hasDigest
                   ? (db
                       .query("SELECT heading FROM digest_sections WHERE window_id = ? ORDER BY position")
@@ -619,6 +629,10 @@ export function createApp(config: AppConfig, db: Database) {
                   headings,
                   model: hasDigest ? (w!.model as string | null) : null,
                   provider: hasDigest ? (w!.provider as string | null) : null,
+                  /** For a chunked month: the model(s) that wrote the chunk
+                   *  summaries the stored digest was synthesised from. */
+                  chunk_summaries: chunkModels.reduce((n, c) => n + c.n, 0),
+                  chunk_models: chunkModels.map((c) => c.model),
                   generated_at: hasDigest ? (w!.generated_at as string | null) : null,
                   // Why a generate attempt would be refused right now —
                   // computed per month so the UI never offers a button
@@ -947,15 +961,26 @@ export function createApp(config: AppConfig, db: Database) {
           // ---- settings: single store (migration 0007) ----------------
           // Workspace settings live only in history.db (app_settings).
           // The frontend's old localStorage copy is retired.
-          .get("/api/settings", () => ({ settings: getSettings(db) }))
+          // Settings with the digest fields reporting the value generation
+          // would really use (an env var or the default when the field is
+          // unstored), so the screen never shows a model that differs from
+          // the one the next run calls.
+          .get("/api/settings", () => {
+            const cfg = generationConfig(db);
+            return { settings: effectiveSettings(getSettings(db), cfg) };
+          })
 
           .put(
             "/api/settings",
             { body: t.Optional(t.Record(t.String(), t.Any())) },
             ({ body }) => {
-              const { settings, ignored } = putSettings(db, (body ?? {}) as Record<string, unknown>);
-              opsLog(db, "settings_updated", { detail: JSON.stringify({ ignored }) });
-              return { settings, ignored };
+              const { settings, ignored, rejected } = putSettings(db, (body ?? {}) as Record<string, unknown>);
+              // `ignored`: unknown keys or wrong type. `rejected`: a known
+              // key whose value policy refuses — reported with its reason
+              // so the screen can say why instead of silently reverting.
+              opsLog(db, "settings_updated", { detail: JSON.stringify({ ignored, rejected: rejected.map((r) => r.key) }) });
+              const cfg = generationConfig(db);
+              return { settings: effectiveSettings(settings, cfg), ignored, rejected };
             })
 
           // ---- exports: server-side, masked, from history.db only -----

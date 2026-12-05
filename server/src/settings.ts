@@ -105,7 +105,8 @@ const NO_SECRET_KEYS = new Set<keyof Settings>([
 /** The digest endpoint receives the API key and the month's message
  *  text, so its base URL is restricted: https to an allowlisted host,
  *  or plain http to loopback only (local stubs). DIGEST_ALLOWED_API_HOSTS
- *  (comma-separated) extends the allowlist without a redeploy. */
+ *  is the COMPLETE list of allowed remote hosts — it replaces the default
+ *  `9router.halotec.my.id`, it does not add to it. */
 const DEFAULT_ALLOWED_API_HOST = "9router.halotec.my.id";
 
 export function apiUrlAllowed(raw: string): { ok: boolean; reason: string | null } {
@@ -150,6 +151,19 @@ function isValidValue(key: keyof Settings, value: unknown): boolean {
   return false;
 }
 
+/** The stored JSON value of one key, WITHOUT validity filtering — for
+ *  spotting a stored value that the policy now refuses (storedSettings
+ *  would silently omit it, and callers must not mistake that for unset). */
+export function rawStoredSetting(db: Database, key: keyof Settings): unknown {
+  try {
+    const row = db.query("SELECT value FROM app_settings WHERE key = ?").get(key) as { value: string } | null;
+    if (!row) return undefined;
+    return JSON.parse(row.value) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Only what is explicitly stored in app_settings (valid values only).
  *  getSettings merges DEFAULT_SETTINGS, so its output cannot tell "the
  *  operator saved this" from "nobody touched it" — callers that need that
@@ -179,25 +193,72 @@ export function getSettings(db: Database): Settings {
   return { ...DEFAULT_SETTINGS, ...storedSettings(db) };
 }
 
+/** The four digest fields where env/defaults can apply. */
+export type DigestField = "digestApiBaseUrl" | "digestPrimaryModel" | "digestSubmodelModel" | "digestFallbackModels";
+
+/** Settings whose digest fields show the value generation would REALLY
+ *  use, not the built-in default standing in for an unstored field. The
+ *  Settings screen must never display a model that differs from the one
+ *  the next run would call (or save that value over an env var). */
+export function effectiveSettings(
+  merged: Settings,
+  effective: { baseUrl: string; primary: string; submodel: string; fallbacks: string[] },
+): Settings {
+  return {
+    ...merged,
+    digestApiBaseUrl: effective.baseUrl,
+    digestPrimaryModel: effective.primary,
+    digestSubmodelModel: effective.submodel,
+    digestFallbackModels: effective.fallbacks.join(", "),
+  };
+}
+
+/** Why a known key was refused, for the settings screen. */
+function rejectionReason(key: keyof Settings, value: unknown): string {
+  if (key === "digestApiBaseUrl" && typeof value === "string") {
+    const policy = apiUrlAllowed(value);
+    return policy.reason ?? "not allowed";
+  }
+  if (NO_SECRET_KEYS.has(key) && typeof value === "string" && looksLikeSecret(value)) {
+    return "that looks like a credential; the API key belongs in the server environment, not in a setting";
+  }
+  const d = DEFAULT_SETTINGS[key];
+  return typeof d === "boolean"
+    ? "expected true or false"
+    : typeof d === "number"
+      ? "expected a number"
+      : key === "density"
+        ? 'expected "comfortable" or "compact"'
+        : "expected a text value";
+}
+
 /**
  * Store a partial settings update. Only known keys with the right JSON
- * type are accepted; anything else is reported back as ignored.
- * Returns the merged settings plus the ignored keys.
+ * type and an allowed value are accepted. Two reports come back so the
+ * caller can be precise:
+ *   ignored  — unknown key, or the wrong JSON type
+ *   rejected — a known key whose value policy refused (with a reason)
+ * Returns the merged settings.
  */
 export function putSettings(
   db: Database,
   patch: Record<string, unknown>,
-): { settings: Settings; ignored: string[] } {
+): { settings: Settings; ignored: string[]; rejected: { key: string; reason: string }[] } {
   const ignored: string[] = [];
+  const rejected: { key: string; reason: string }[] = [];
   const now = new Date().toISOString();
   for (const [key, value] of Object.entries(patch)) {
-    if (!(KEYS as string[]).includes(key) || !isValidValue(key as keyof Settings, value)) {
+    if (!(KEYS as string[]).includes(key)) {
       ignored.push(key);
+      continue;
+    }
+    if (!isValidValue(key as keyof Settings, value)) {
+      rejected.push({ key, reason: rejectionReason(key as keyof Settings, value) });
       continue;
     }
     db.query(
       "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     ).run(key, JSON.stringify(value), now);
   }
-  return { settings: getSettings(db), ignored };
+  return { settings: getSettings(db), ignored, rejected };
 }
