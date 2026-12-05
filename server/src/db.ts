@@ -14,7 +14,7 @@ import type { AppConfig } from "./config";
 
 export type Db = Database;
 
-const KNOWN_MIGRATIONS = 10; // 0001..0010 in src/migrations/
+const KNOWN_MIGRATIONS = 11; // 0001..0011 in src/migrations/
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -107,7 +107,64 @@ export function runMigrations(
     console.log(`[db] migration ${file} applied`);
   }
   alignCoreColumns(db);
+  backfillContentHashes(db);
   return { applied, version: schemaVersion(db) };
+}
+
+/** Stable identity for one message, shared by the GOWA sync and the
+ *  chat-export importer: timestamp, sender, body and attachment name.
+ *  The message id is NOT part of it — an export row has no GOWA id, so the
+ *  id can never be the dedup key across the two sources. */
+export function messageContentHash(m: {
+  timestamp: string | null;
+  senderName: string | null;
+  senderJid?: string | null;
+  content: string | null;
+  filename?: string | null;
+}): string {
+  const norm = (v: string | null | undefined) => (v ?? "").trim().replace(/\s+/g, " ");
+  return sha256Hex(
+    [norm(m.timestamp), norm(m.senderName) || norm(m.senderJid), norm(m.content), norm(m.filename)].join("\u0001"),
+  );
+}
+
+/** Fill content_hash for rows that predate migration 0011 (and any row a
+ *  future insert forgets). Derived data only; runs once while any row is
+ *  NULL, then is a single COUNT query. */
+export function backfillContentHashes(db: Database): number {
+  const hasColumn = (db.query("PRAGMA table_info(messages)").all() as { name: string }[]).some(
+    (c) => c.name === "content_hash",
+  );
+  if (!hasColumn) return 0;
+  const missing = db.query("SELECT COUNT(*) AS c FROM messages WHERE content_hash IS NULL").get() as { c: number };
+  if (missing.c === 0) return 0;
+  const rows = db
+    .query("SELECT id, timestamp, sender_name, sender_jid, content, filename FROM messages WHERE content_hash IS NULL")
+    .all() as {
+    id: string;
+    timestamp: string | null;
+    sender_name: string | null;
+    sender_jid: string | null;
+    content: string | null;
+    filename: string | null;
+  }[];
+  const update = db.query("UPDATE messages SET content_hash = ? WHERE id = ?");
+  db.transaction(() => {
+    for (const r of rows) {
+      update.run(
+        messageContentHash({
+          timestamp: r.timestamp,
+          senderName: r.sender_name,
+          senderJid: r.sender_jid,
+          content: r.content,
+          filename: r.filename,
+        }),
+        r.id,
+      );
+    }
+  })();
+  console.log(`[db] content_hash backfilled for ${rows.length} message(s)`);
+  return rows.length;
 }
 
 /**

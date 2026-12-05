@@ -142,3 +142,30 @@ test("logout returns to the login form and the session no longer works", async (
   const api = await page.request.get(`${base}/api/chats`);
   expect(api.status()).toBe(401);
 });
+
+test("the chat import panel takes an export and shows the countable report", async ({ page }) => {
+  // Synthetic .txt only; nothing from a real phone is used in the suite.
+  await login(page);
+  await page.getByRole("navigation", { name: /primary/i }).getByRole("button", { name: /settings/i }).click();
+  await page.getByRole("button", { name: /chat import/i }).click();
+  await expect(page.getByRole("heading", { name: /chat import/i }).first()).toBeVisible();
+  // Fill the form the way an operator does.
+  await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic browser import");
+  await page.locator('input[placeholder="2026-11"]').fill("2024-11");
+  const exportText = [
+    "[1/11/24, 09.00.12] Synthetic Alice: fixtureterm: browser import line",
+    "[1/11/24, 09.01.00] Synthetic Bob: image omitted",
+  ].join("\n");
+  await page.locator('input[type="file"]').first().setInputFiles({
+    name: "synthetic-export.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from(exportText, "utf8"),
+  });
+  await page.getByRole("button", { name: /^import chat$/i }).click();
+  // The report is countable and says what happened.
+  await expect(page.getByText(/Imported 2 of 2 parsed messages/i)).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText(/2 parsed/i).first()).toBeVisible();
+  // Re-importing the same export reports duplicates instead of adding rows.
+  await page.getByRole("button", { name: /^import chat$/i }).click();
+  await expect(page.getByText(/2 already present/i)).toBeVisible({ timeout: 20_000 });
+});

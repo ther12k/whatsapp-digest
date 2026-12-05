@@ -1,7 +1,7 @@
 # Prod status
 
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
-unit), schema **v10**, **Elysia 2.0.0-rc.7** (release candidate, pinned
+unit), schema **v11**, **Elysia 2.0.0-rc.7** (release candidate, pinned
 exactly; npm `latest` is still the 1.4.32 stable line). Last verified
 **2026-12-05** (live `curl` + login):
 
@@ -59,6 +59,40 @@ exactly; npm `latest` is still the 1.4.32 stable line). Last verified
   re-verified live after deploy.
 - Passcodes and tokens in message text are replaced with `[REDACTED]`.
 - Masking is not exhaustive: review any export before sharing it.
+
+## Chat-export import (main-number safe path)
+
+Rizky's main number must never touch GOWA. For its chats the operator
+exports the chat from the phone ("Export chat → Without media"),
+downloads the media files separately, and uploads both at
+**Settings → Chat import** (`POST /api/import/chat`, multipart).
+
+- Rows land in the **same single store** (`history.db`) and appear to the
+  reader, search and exports as any other chat. Imported chats carry
+  `messages.source = 'import'` and a derived chat key (`import:<hash>`),
+  because a `.txt` export carries no JID and inventing one would be a guess.
+- **Masking happens at import**, not at export: a bare-phone sender or
+  chat name is hashed before the row is written, so the raw number never
+  enters the database.
+- **Dedup is by content hash** (`timestamp + sender + body + attachment
+  marker`), not message id. The GOWA sync writes the same hash, so an
+  export of a chat that was already synced adds 0 rows and is reported as
+  a duplicate (`from_gowa` in the report). Re-importing the same export
+  also adds 0. Stored rows keep their original `source`.
+- Parsing handles Android (`[1/11/24, 09.00.12]`, `1/11/24, 09.00 -`),
+  and iOS (`[01/11/2024, 09:00:12]`, 12-hour with AM/PM) formats,
+  multi-line bodies, media placeholders, and system lines. **Anything
+  ambiguous is parked** in the import report with its line number — never
+  guessed. Ambiguous `d/m/yy` dates are read day-first and the report says
+  so; messages outside the chosen month are parked too.
+- Media files match placeholders by name when the export names one, else
+  by order. Extra files are listed as unmatched; a placeholder with no
+  uploaded file is recorded as `missing` media on the message row.
+- **Status: synthetic verification only.** The parser and importer are
+  covered by 23 tests against synthetic fixtures (multi-line, media
+  matched/unmatched, re-import, second chat isolation, masking, parked
+  lines). They have **not** been run against a real phone export — that
+  needs Rizky's `.txt` plus media folder.
 
 ## Digest generation
 
@@ -137,15 +171,59 @@ Both stored digests are **real model summaries**, not placeholders:
   five-hour quota on every real run, so the fallback `ccs/gpt-6-luna`
   wrote both digests. The rows say so; nothing claims GLM produced them.
 
+## GOWA hardening audit (read-only, 2026-12-06)
+
+Inspected before changing anything. **No changes were made** — this is the
+before-state, with what already holds and what should change.
+
+Already in place:
+
+- **One session, one replica.** Container `gowa` (image
+  `aldinokemal2104/go-whatsapp-web-multidevice:v9.12.0`, the latest
+  upstream release), unprivileged `podman` view hides it — it runs as root
+  under Podman. `RestartCount: 0`, started 2026-12-04, no restart loop.
+- **Session persisted on disk:** bind mount `/home/opc/gowa/storages` →
+  `/app/storages` (mode 600). The session DB is `chatstorage.db`; a
+  container recreate keeps it, so no re-scan is needed on upgrade.
+- **Loopback only:** `3001/tcp` bound to `127.0.0.1:3001`. NPM Basic Auth
+  on `gowa.rizeva.my.id` is kept (separate from the app's removed auth).
+- **Zero sending from this app.** The backend calls only `GET /app/status`
+  and `GET /chats` (plus chat messages and media downloads). No `/send`,
+  no presence call, no read-receipt call anywhere in `server/src`.
+- **No ban-risk signals in 48 h of logs:** 0× HTTP 463, 0× 429, 0×
+  "logged out"/`LoggedOut`, 0 conflict/stream-replaced events. (Three
+  literal "463" hits are digits inside media paths, not statuses.)
+
+What should change (needs Rizky's go-ahead — a container recreate):
+
+- `--auto-download-media` **defaults to true** and the container passes no
+  flags, so every incoming media message is downloaded to GOWA's own
+  storage: server-visible activity this app does not need, because the app
+  fetches the files it wants through `/message/:id/download`.
+- `--presence-pulse-enabled` **defaults to true**, 24 h interval, and
+  `--presence-on-connect` defaults to `unavailable`. Neither is used by
+  this app.
+- `--auto-mark-read` is **off** (default false) — already correct.
+- `--auto-reject-call` defaults to false — leave as is.
+- Turning auto-download off only stops GOWA's own copy; the app's media
+  sync keeps working (it downloads on demand). Existing files under
+  `storages/statics` stay on disk either way.
+
+Suggested flags for the one recreate that applies this:
+`rest --auto-download-media=false --presence-pulse-enabled=false
+--presence-on-connect=unavailable`. One restart, no re-pair, no session
+move.
+
 ## Test layers
 
-1. `cd server && bun test` — 103 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 124 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
-2. `npx playwright test --config playwright.config.ts` — 12 pass across
+2. `npx playwright test --config playwright.config.ts` — 13 pass across
    three specs, and each test also passes in isolation (`-g <name>`):
    setup happens once in `beforeAll` through the API, every test gets its
    own page fixture, and each backend removes its temp directory on
-   shutdown. `setup.spec.ts` owns the first-run form, `delta-save.spec.ts`
+   shutdown. `setup.spec.ts` owns the first-run form, the chat-import panel has its
+   own browser test in `app.spec.ts`, `delta-save.spec.ts`
    spawns a backend with `DIGEST_ORCHESTRATOR_MODEL` set and proves a UI
    save of an unrelated field leaves the env value in charge. Loopback,
    synthetic fixtures, real backend + built bundle in Chromium.

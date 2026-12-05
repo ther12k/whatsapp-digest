@@ -73,7 +73,7 @@ beforeAll(() => {
   db = openDb(config);
   let backupRequested = false;
   const migration = runMigrations(db, config, { onBeforeMigrate: () => { backupRequested = true; } });
-  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], version: 10 });
+  expect(migration).toEqual({ applied: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], version: 11 });
   expect(backupRequested).toBe(false);
   seedSmokeFixture(db);
   app = createApp(config, db);
@@ -96,7 +96,7 @@ describe("health + frontend placeholder", () => {
     const { res, json } = await req("/api/health");
     expect(res.status).toBe(200);
     expect(json?.status).toBe("ok");
-    expect(json?.schema_version).toBe(10);
+    expect(json?.schema_version).toBe(11);
     expect(json?.gowa).toMatchObject({ connected: null });
     // Public endpoint: no DB path, no row counts, no upstream URL.
     expect(json).not.toHaveProperty("db");
