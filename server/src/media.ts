@@ -370,6 +370,10 @@ export async function fetchOneMedia(
     )
     .get(messageId) as (PendingMediaRow & { error: string | null; source: string }) | undefined;
   if (!row) return finish("not_found");
+  // A file that is on disk needs no gateway, wherever it came from. This
+  // comes first on purpose: an imported file IS stored, and asking for it
+  // by hand must say so, not tell the operator to re-import.
+  if (row.fetch_state === "downloaded" && filePresent(row)) return finish("downloaded");
   if (row.source === "import") {
     // Uploaded from a phone export: GOWA has never seen this message, so
     // there is nothing for the gateway to download.
@@ -380,7 +384,6 @@ export async function fetchOneMedia(
   }
   if (isVoiceNote(row.media_type)) return finish("skipped");
   if (!mediaStorageEnabled(db)) return finish("skipped");
-  if (row.fetch_state === "downloaded" && filePresent(row)) return finish("downloaded");
   const state = await fetchMediaForMessage(
     db,
     config,

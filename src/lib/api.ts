@@ -68,7 +68,9 @@ export type ApiChat = {
 export type ApiMessage = {
   id: string;
   chat_jid: string;
-  sender_jid: string;
+  /** The sender's JID for a synced row. NULL for an imported one — an
+   *  export carries no JID — so read it as `string | null`. */
+  sender_jid: string | null;
   sender_name: string | null;
   timestamp: string;
   content: string | null;
@@ -320,6 +322,9 @@ export type ApiImportReport = {
   imported: number;
   duplicates: number;
   system_lines: number;
+  /** The lines counted as notifications, to open the export at. What they
+   *  said is never part of a report. */
+  system: { line: number }[];
   /** Where a line was refused and why. Its text is never part of a report. */
   parked: { line: number; reason: string }[];
   media: { matched: number; stored: number; unmatched: { filename: string; bytes: number }[] };

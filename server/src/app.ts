@@ -944,8 +944,10 @@ export function createApp(config: AppConfig, db: Database) {
               );
             }
             const mediaEntries = all("media").filter((entry): entry is File => entry instanceof File);
-            // The size rules first, on the parts' declared sizes: an
-            // oversized upload is refused before its bytes are copied.
+            // The size rules, on the parts' declared sizes, before the
+            // handler copies a part out of the already-parsed body. They
+            // cannot run ahead of the framework's multipart parse (see
+            // uploadProblem): Bun's own request limit is what bounds that.
             const problem = uploadProblem(
               file.size,
               mediaEntries.map((entry) => ({ filename: entry.name, size: entry.size })),

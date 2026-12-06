@@ -391,7 +391,9 @@ backup/download; a daily cron still needs operator approval.**
   re-imported with it. Date order (`d/m/y` vs `m/d/y`) is read from the
   file's own unambiguous dates, or chosen on the form. Lines the parser
   cannot place are parked with a line number and a reason — their text is
-  never stored — and unmatched media is listed, never guessed. One upload is
+  never stored — and notification lines (a timestamp with no sender) are
+  counted and listed by line number the same way. Unmatched media is
+  listed, never guessed. One upload is
   capped by the server's request limit (about 128 MB); a re-import with the
   remaining files only adds what is missing. Verified against synthetic
   fixtures only; a real export is needed before it can be called

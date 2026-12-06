@@ -62,10 +62,24 @@ function initialsFor(name: string): string {
   return name.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '??';
 }
 
-function displayName(senderName: string | null, senderJid: string): string {
-  const n = (senderName ?? '').trim();
-  if (n) return n;
-  return senderJid.split('@')[0];
+/** What a message's sender is known by — a Map key and a hash input, so
+ *  never null. A synced row carries its JID. An imported row cannot: an
+ *  export has none. Any row without one is known by the name stored for
+ *  it (a bare number is already hashed at import), and a row with no name
+ *  either — "You:" when no self name was given, or a line with no usable
+ *  sender — joins every other unnamed one. */
+function senderKeyFor(row: ApiMessage): string {
+  if (row.sender_jid) return row.sender_jid;
+  const name = (row.sender_name ?? '').trim();
+  return name ? `name:${name}` : 'name:unnamed';
+}
+
+function senderNameFor(row: ApiMessage): string {
+  const name = (row.sender_name ?? '').trim();
+  if (name) return name;
+  // A synced row with no stored name shows the number part of its JID, as
+  // it always has. A row with neither has nothing else to show.
+  return row.sender_jid ? row.sender_jid.split('@')[0] : 'Unknown';
 }
 
 // ---------------------------------------------------------------------------
@@ -77,12 +91,13 @@ function mapMessage(row: ApiMessage, chatId: string): Message {
   const day = ts.slice(0, 10);
   const dnum = Number(day.slice(8, 10)) || 1;
   const mediaType = row.media_type ?? '';
+  const senderKey = senderKeyFor(row);
   return {
     gid: row.id,
     chatId,
-    senderId: senderIdFor(row.sender_jid),
-    senderJid: row.sender_jid,
-    senderName: displayName(row.sender_name, row.sender_jid),
+    senderId: senderIdFor(senderKey),
+    senderJid: senderKey,
+    senderName: senderNameFor(row),
     day,
     time: ts.slice(11, 16),
     kind: mediaType === 'image' ? 'photo' : mediaType ? 'media' : 'text',

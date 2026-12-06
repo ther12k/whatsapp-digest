@@ -48,6 +48,14 @@ async function login(page: Page): Promise<void> {
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible({ timeout: 20_000 });
 }
 
+/** Open Settings → Chat import. The tab's name is matched exactly on
+ *  purpose: once an import has run, the activity feed lists buttons named
+ *  "chat imported {…}", which a loose /chat import/i also matches. */
+async function openChatImport(page: Page): Promise<void> {
+  await page.getByRole("navigation", { name: /primary/i }).getByRole("button", { name: /settings/i }).click();
+  await page.getByRole("button", { name: "Chat import", exact: true }).click();
+}
+
 // Each test takes Playwright's own `page` fixture: a fresh browser context
 // per test (fresh cookie jar), closed by the fixture when the test ends.
 // No page or context is shared, so nothing leaks between tests.
@@ -146,14 +154,17 @@ test("logout returns to the login form and the session no longer works", async (
 test("the chat import panel takes an export and shows the countable report", async ({ page }) => {
   // Synthetic .txt only; nothing from a real phone is used in the suite.
   await login(page);
-  await page.getByRole("navigation", { name: /primary/i }).getByRole("button", { name: /settings/i }).click();
-  await page.getByRole("button", { name: /chat import/i }).click();
+  await openChatImport(page);
   await expect(page.getByRole("heading", { name: /chat import/i }).first()).toBeVisible();
+  // The name is what the import is filed under, and the form says so: the
+  // same name for every export of one chat, or the months land in two chats.
+  await expect(page.getByText(/use the same name for every export of one chat/i)).toBeVisible();
   // Fill the form the way an operator does.
   await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic browser import");
   const exportText = [
     "[1/11/24, 09.00.12] Synthetic Alice: fixtureterm: browser import line",
     "[1/11/24, 09.01.00] Synthetic Bob: image omitted",
+    "[1/11/24, 09.02.00] Synthetic Alice changed the group icon",
   ].join("\n");
   await page.locator('input[type="file"]').first().setInputFiles({
     name: "synthetic-export.txt",
@@ -164,7 +175,73 @@ test("the chat import panel takes an export and shows the countable report", asy
   // The report is countable and says what happened.
   await expect(page.getByText(/Imported 2 of 2 parsed messages/i)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(/2 parsed/i).first()).toBeVisible();
+  // The third line is a notification: counted, with its line number listed
+  // so it can be checked in the export — and its text is not on screen.
+  await expect(page.getByText(/1 system lines/i)).toBeVisible();
+  await expect(page.getByText(/Notification lines \(counted, never stored as messages\)/i)).toBeVisible();
+  await expect(page.getByText(/^lines 3$/)).toBeVisible();
+  await expect(page.getByText("changed the group icon")).toHaveCount(0);
   // Re-importing the same export reports duplicates instead of adding rows.
   await page.getByRole("button", { name: /^import chat$/i }).click();
   await expect(page.getByText(/2 already present/i)).toBeVisible({ timeout: 20_000 });
+});
+
+test("an upload the server refuses for its size says why and what to do", async ({ page }) => {
+  // Bun answers a body over its limit with a bare 413 before the app ever
+  // sees the request. Sending a real 128 MB body would be slow and prove
+  // no more: that status is all the browser gets, so that is simulated.
+  await login(page);
+  await openChatImport(page);
+  await page.route("**/api/import/chat", (route) => route.fulfill({ status: 413, body: "" }));
+  await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic too large");
+  await page.locator('input[type="file"]').first().setInputFiles({
+    name: "synthetic-export.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("[1/11/24, 09.00.00] Synthetic Alice: synthetic line", "utf8"),
+  });
+  await page.getByRole("button", { name: /^import chat$/i }).click();
+  // The reason and the way out, where a dead button would otherwise be.
+  await expect(page.getByText(/too large for one request/i)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/Attach fewer media files and upload the same export again/i)).toBeVisible();
+  // The form is usable again: it is not stuck on "Importing…".
+  await expect(page.getByRole("button", { name: /^import chat$/i })).toBeEnabled();
+});
+
+test("the app still loads once a chat has been imported, and the chat reads with its names", async ({ page }) => {
+  // Every imported row is stored WITHOUT a sender JID — an export carries
+  // none. The app's loader used to hash that field as if it were always
+  // there, so the first real import left the dashboard unable to load.
+  await login(page);
+  await openChatImport(page);
+  await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic imported reader");
+  await page.locator('input[placeholder="optional"]').fill("Synthetic owner");
+  const exportText = [
+    "[1/11/24, 09.00.12] Synthetic Alice: fixtureterm: imported reader line",
+    "[1/11/24, 09.01.00] You: synthetic own line from the export",
+    "[2/11/24, 09.02.00] Synthetic Bob: second imported sender",
+  ].join("\n");
+  await page.locator('input[type="file"]').first().setInputFiles({
+    name: "synthetic-export.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from(exportText, "utf8"),
+  });
+  await page.getByRole("button", { name: /^import chat$/i }).click();
+  await expect(page.getByText(/Imported 3 of 3 parsed messages/i)).toBeVisible({ timeout: 20_000 });
+  // A fresh load of the whole app, with the imported chat now in the store.
+  // A reload stays on the screen it was on, so the shell is what proves the
+  // load: before the fix nothing but the error line rendered.
+  await page.reload();
+  await expect(page.getByRole("button", { name: /sign out/i })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("Could not load the live archive")).toHaveCount(0);
+  // The imported chat opens in the reader under the names the export used
+  // — "You:" under the self name the operator typed.
+  await page.getByRole("navigation", { name: /primary/i }).getByRole("button", { name: /^chats/i }).click();
+  await page.getByText("Synthetic imported reader").first().click();
+  await expect(page.getByText(/fixtureterm: imported reader line/i)).toBeVisible({ timeout: 15_000 });
+  // The name above each bubble — not the sender filter's <option>, which
+  // carries the same text but is never "visible" while the select is shut.
+  const bubbleSender = (name: string) => page.locator("span.sender", { hasText: name }).first();
+  await expect(bubbleSender("Synthetic Alice")).toBeVisible();
+  await expect(bubbleSender("Synthetic Bob")).toBeVisible();
+  await expect(bubbleSender("Synthetic owner")).toBeVisible();
 });

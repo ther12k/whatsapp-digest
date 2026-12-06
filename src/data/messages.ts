@@ -15,7 +15,9 @@ export type Message = {
   gid: string;
   chatId: string;
   senderId: string;
-  /** Sender JID — live rows carry the real JID from the server; the UI never ships it in an export (hashed there). */
+  /** Sender key — a synced row's real JID from the server; an imported row
+   *  has none, so its stored name stands in (see senderKeyFor). The UI
+   *  never ships it in an export (hashed there). */
   senderJid: string;
   /** Real sender display name from the database. */
   senderName: string;

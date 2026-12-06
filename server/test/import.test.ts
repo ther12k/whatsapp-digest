@@ -5,7 +5,7 @@
 // read, and nothing from a real phone is needed for this file to pass.
 import { describe, expect, test, beforeAll, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backfillContentHashes, openDb, messageContentHash, runMigrations, sha256Hex } from "../src/db";
@@ -18,6 +18,7 @@ import {
   uploadProblem,
 } from "../src/import";
 import { parseExport, periodsIn } from "../src/import-parse";
+import { mediaRoot } from "../src/media";
 import { seedSmokeFixture, testConfig, GROUP_JID } from "./fixtures";
 
 // 1x1 PNG, generated once (not a real photo, not from any phone).
@@ -143,7 +144,34 @@ describe("export parser", () => {
   test("an operator's choice never overrides a date that can only be the other way", () => {
     const r = parseExport("[25/3/24, 09.00.00] A: first", { dateOrder: "mdy" });
     expect(r.messages[0]!.timestamp.slice(0, 10)).toBe("2024-03-25");
-    expect(r.notes).toEqual(["1 timestamp(s) in the file can only be day-first; those were read that way"]);
+    // The date settled itself; the month-first choice had nothing to do
+    // with it — and its presence is a reason to doubt that choice.
+    expect(r.notes).toEqual([
+      "1 timestamp(s) in the file can only be day-first: those settle themselves whatever order is chosen, so check that month-first is right for the rest of the file",
+    ]);
+    const otherWay = parseExport("[3/25/24, 09.00.00] A: first", { dateOrder: "dmy" });
+    expect(otherWay.notes).toEqual([
+      "1 timestamp(s) in the file can only be month-first: those settle themselves whatever order is chosen, so check that day-first is right for the rest of the file",
+    ]);
+  });
+
+  test("a file that mixes both orders says so, whichever there is more of", () => {
+    // Two month-only stamps against one day-only: month-first is read…
+    const mdy = parseExport(
+      ["[3/25/24, 09.00.00] A: month-only", "[4/26/24, 09.01.00] A: month-only", "[25/3/24, 09.02.00] A: day-only", "[3/4/24, 09.03.00] A: ambiguous"].join(
+        "\n",
+      ),
+    );
+    expect(mdy.messages.at(-1)!.timestamp.slice(0, 10)).toBe("2024-03-04");
+    // …and the note names both counts, as it does the other way round.
+    expect(mdy.notes).toEqual(["the file mixes date orders (2 month-only, 1 day-only); ambiguous dates were read month-first"]);
+    const dmy = parseExport(
+      ["[25/3/24, 09.00.00] A: day-only", "[26/3/24, 09.01.00] A: day-only", "[3/25/24, 09.02.00] A: month-only", "[3/4/24, 09.03.00] A: ambiguous"].join(
+        "\n",
+      ),
+    );
+    expect(dmy.messages.at(-1)!.timestamp.slice(0, 10)).toBe("2024-04-03");
+    expect(dmy.notes).toEqual(["the file mixes date orders (2 day-only, 1 month-only); ambiguous dates were read day-first"]);
   });
 
   test("a line that cannot be placed is parked with its line number, never guessed into a message", () => {
@@ -237,6 +265,31 @@ describe("export parser", () => {
     expect(r.messages.length).toBe(1);
     expect(r.messages[0]!.content).toBe("a real message");
     expect(r.system.length).toBe(3);
+    // Each one knows its line, so it can be checked against the export.
+    expect(r.system.map((s) => s.line)).toEqual([1, 2, 3]);
+  });
+
+  test("a separator that cannot be a sender leaves a sender-less message, never a notification", () => {
+    // Routing these to the system bucket would DELETE them: a
+    // notification's text is never stored.
+    const long = "L".repeat(65);
+    const r = parseExport(
+      [
+        `[1/11/24, 09.00.00] ${long}: from a name of 65 characters`,
+        "[2/11/24, 09.00.00]    : after an empty name",
+        "[3/11/24, 09.00.00] http: not a scheme, just text",
+      ].join("\n"),
+    );
+    expect(r.system).toEqual([]);
+    expect(r.unparsed).toEqual([]);
+    expect(r.messages.map((m) => m.senderName)).toEqual([null, null, null]);
+    expect(r.messages.every((m) => !m.fromMe)).toBe(true);
+    // Nothing of the line is dropped, the unusable sender included.
+    expect(r.messages.map((m) => m.content)).toEqual([
+      `${long}: from a name of 65 characters`,
+      ": after an empty name",
+      "http: not a scheme, just text",
+    ]);
   });
 
   test("a 24-hour export raises no 12-hour warning", () => {
@@ -253,6 +306,10 @@ describe("export parser", () => {
 // ---------------------------------------------------------------------------
 describe("chat import", () => {
   const imported = () => importChatJid("Synthetic imported group");
+  /** The directory an imported chat's media files are written to, and
+   *  what is in it. */
+  const mediaDirOf = (jid: string) => join(mediaRoot(config), sha256Hex(jid).slice(0, 32));
+  const filesIn = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
 
   test("imports synthetic messages and media, with a countable report", () => {
     const report = importChatExport(db, config, {
@@ -268,6 +325,11 @@ describe("chat import", () => {
     expect(report.media.stored).toBe(2);
     expect(report.media.unmatched).toEqual([]);
     expect(report.parked).toEqual([]);
+    // The export's one notification ("changed the group icon", line 10) is
+    // counted and its line listed; its text is in neither.
+    expect(report.system_lines).toBe(1);
+    expect(report.system).toEqual([{ line: 10 }]);
+    expect(JSON.stringify(report)).not.toContain("changed the group icon");
     expect(report.period).toBeNull();
     expect(report.months).toEqual([
       { month: "2024-11", messages: 7 },
@@ -290,6 +352,102 @@ describe("chat import", () => {
     // The key depends on the name only — not on a month.
     expect(importChatJid("  Synthetic Imported Group ")).toBe(imported());
     expect(importChatJid("Synthetic other import")).not.toBe(imported());
+  });
+
+  test("a name typed with a double space is the same chat, not a second one", () => {
+    // The name is typed by hand on every import; whitespace runs are
+    // typing noise, not a different chat.
+    expect(importChatJid("My  Group")).toBe(importChatJid("My Group"));
+    expect(importChatJid("My\t Group")).toBe(importChatJid("My Group"));
+    // A genuinely different name still is.
+    expect(importChatJid("My Group")).not.toBe(importChatJid("My Other Group"));
+    const text = "[1/11/24, 09.00.00] Synthetic Alice: one synthetic line";
+    const first = importChatExport(db, config, { chatName: "Synthetic double  spaced", text, media: [] });
+    const again = importChatExport(db, config, { chatName: "Synthetic double spaced", text, media: [] });
+    expect(first.imported).toBe(1);
+    // Same chat: the second upload finds the row, it does not add one.
+    expect(again.imported).toBe(0);
+    expect(again.duplicates).toBe(1);
+    expect((db.query("SELECT COUNT(*) AS c FROM chats WHERE jid = ?").get(importChatJid("Synthetic double spaced")) as { c: number }).c).toBe(1);
+  });
+
+  test("a sender with a name of 65 characters or more is stored as a sender-less message, not dropped", () => {
+    const long = "S".repeat(65);
+    const jid = importChatJid("Synthetic long sender");
+    const report = importChatExport(db, config, {
+      chatName: "Synthetic long sender",
+      text: `[1/11/24, 09.00.00] ${long}: synthetic line from a long name`,
+      media: [],
+    });
+    expect(report.imported).toBe(1);
+    // Not counted as a notification: that would have stored none of it.
+    expect(report.system_lines).toBe(0);
+    expect(report.system).toEqual([]);
+    expect(db.query("SELECT sender_name, content, is_from_me FROM messages WHERE chat_jid = ?").get(jid)).toEqual({
+      sender_name: null,
+      content: `${long}: synthetic line from a long name`,
+      is_from_me: 0,
+    });
+  });
+
+  test("a run that fails after writing a media file leaves no file behind", () => {
+    const jid = importChatJid("Synthetic failing run");
+    // The first message stores its file; the second message's INSERT then
+    // fails, so the whole run rolls back.
+    db.query(
+      `CREATE TRIGGER synthetic_abort BEFORE INSERT ON messages
+       WHEN NEW.content LIKE 'synthetic detonate%'
+       BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END`,
+    ).run();
+    try {
+      expect(() =>
+        importChatExport(db, config, {
+          chatName: "Synthetic failing run",
+          text: "[1/11/24, 09.00.00] Synthetic Alice: image omitted\n[1/11/24, 09.01.00] Synthetic Bob: synthetic detonate",
+          media: [{ filename: "doomed.png", bytes: PNG }],
+        }),
+      ).toThrow(/synthetic failure/);
+    } finally {
+      db.query("DROP TRIGGER synthetic_abort").run();
+    }
+    // A failed run stores nothing…
+    expect((db.query("SELECT COUNT(*) AS c FROM messages WHERE chat_jid = ?").get(jid) as { c: number }).c).toBe(0);
+    expect((db.query("SELECT COUNT(*) AS c FROM chats WHERE jid = ?").get(jid) as { c: number }).c).toBe(0);
+    expect((db.query("SELECT COUNT(*) AS c FROM import_runs WHERE chat_jid = ?").get(jid) as { c: number }).c).toBe(0);
+    const strayRows = db
+      .query("SELECT COUNT(*) AS c FROM media md LEFT JOIN messages m ON m.id = md.message_id WHERE m.id IS NULL")
+      .get() as { c: number };
+    expect(strayRows.c).toBe(0);
+    // …and that includes the file the run had already written.
+    expect(filesIn(mediaDirOf(jid))).toEqual([]);
+  });
+
+  test("a media file whose rows cannot be written is removed again, and the row says so", () => {
+    const jid = importChatJid("Synthetic unwritable media");
+    // The file is written first; this makes the row that records it fail.
+    db.query(
+      `CREATE TRIGGER synthetic_abort BEFORE UPDATE OF media_path ON messages
+       BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END`,
+    ).run();
+    let report: ReturnType<typeof importChatExport> | undefined;
+    try {
+      report = importChatExport(db, config, {
+        chatName: "Synthetic unwritable media",
+        text: "[1/11/24, 09.00.00] Synthetic Alice: image omitted",
+        media: [{ filename: "unrecorded.png", bytes: PNG }],
+      });
+    } finally {
+      db.query("DROP TRIGGER synthetic_abort").run();
+    }
+    // The message is stored and the file is not counted as stored…
+    expect(report?.imported).toBe(1);
+    expect(report?.media).toMatchObject({ matched: 1, stored: 0 });
+    // …nor left on disk without a row.
+    expect(filesIn(mediaDirOf(jid))).toEqual([]);
+    const row = db
+      .query("SELECT fetch_state, error, local_path FROM media WHERE message_id = (SELECT id FROM messages WHERE chat_jid = ?)")
+      .get(jid) as { fetch_state: string; error: string; local_path: string | null };
+    expect(row).toEqual({ fetch_state: "failed", error: "could not write the uploaded file", local_path: null });
   });
 
   test("the stored media file is readable at its recorded path, and the row says it is stored", () => {
@@ -566,7 +724,7 @@ describe("chat import", () => {
     ).toThrow(/larger than/i);
   });
 
-  test("the size rules can be applied before a part is read into memory", () => {
+  test("the size rules work on declared sizes, before the handler copies a part", () => {
     expect(uploadProblem(MAX_EXPORT_BYTES, [])).toBeNull();
     expect(uploadProblem(MAX_EXPORT_BYTES + 1, [])).toMatch(/export text is larger than/i);
     const files = (n: number) => Array.from({ length: n }, (_, i) => ({ filename: `f${i}.bin`, size: 1 }));

@@ -3,8 +3,10 @@
 // This is the MAIN-number-safe path: the phone's "Export chat → Without
 // media" .txt plus the media files downloaded separately, uploaded here.
 // The panel never shows message bodies — only the countable report
-// (imported / duplicates / parked lines / matched and unmatched media) so
-// an operator can see exactly what a run did before trusting it.
+// (imported / duplicates / parked lines / notification line numbers /
+// matched and unmatched media) so an operator can see exactly what a run
+// did before trusting it, and check the refused and skipped lines in the
+// export itself.
 //
 // A re-import of the same export is expected and harmless: duplicates are
 // reported, not stored. An import is its own chat: it never merges with a
@@ -82,7 +84,10 @@ export function ChatImportPanel() {
         </Note>
       </div>
 
-      <SettingRow label="Chat name" description="Labels the chat row. A bare phone number is hashed like every other export.">
+      <SettingRow
+        label="Chat name"
+        description="The import is filed under this name, as its own chat: use the same name for every export of one chat, and a different name for each chat. A bare phone number is hashed like every other export."
+      >
         <Input value={chatName} onChange={(e) => setChatName(e.target.value)} className="w-[260px]" placeholder="e.g. M2MPD Team" />
       </SettingRow>
 
@@ -176,6 +181,16 @@ export function ChatImportPanel() {
                 </div>
               ))}
               {report.parked.length > 10 && <div>…and {report.parked.length - 10} more.</div>}
+            </div>
+          )}
+          {report.system.length > 0 && (
+            <div className="rounded-xl border border-line bg-card-2 p-3 text-[12px] leading-relaxed text-ink-2">
+              <div className="mb-1 font-medium text-ink">Notification lines (counted, never stored as messages)</div>
+              <div className="mb-1">Open the export at these lines to check what the phone wrote there:</div>
+              <div>
+                lines {report.system.slice(0, 50).map((s) => s.line).join(', ')}
+                {report.system.length > 50 ? ` …and ${report.system.length - 50} more.` : ''}
+              </div>
             </div>
           )}
           {report.media.unmatched.length > 0 && (
