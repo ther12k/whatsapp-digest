@@ -258,6 +258,11 @@ type PendingMediaRow = Pick<MediaRow, "message_id" | "chat_jid" | "media_type" |
  * or marked downloaded while the file is gone. Voice notes are excluded
  * (listed only), and `expired` is excluded because retrying it costs a
  * fixed ~30 s at the gateway and is a manual action.
+ *
+ * Only rows the GOWA sync stored. A chat-export import marks a
+ * placeholder with no uploaded file as `missing`; GOWA has never seen
+ * that message, so fetching it would fail and be retried on every run.
+ * The operator supplies such a file by re-importing the chat.
  */
 export function pendingMediaRows(db: Database, limit?: number): PendingMediaRow[] {
   const rows = db
@@ -266,6 +271,7 @@ export function pendingMediaRows(db: Database, limit?: number): PendingMediaRow[
               md.fetch_state, md.local_path
        FROM messages m LEFT JOIN media md ON md.message_id = m.id
        WHERE m.media_type != '' AND m.media_type NOT IN ('audio', 'ptt')
+         AND m.source = 'gowa'
          AND (md.fetch_state IS NULL OR md.fetch_state != 'expired')
        ORDER BY m.timestamp ASC, m.id ASC`,
     )
@@ -357,13 +363,21 @@ export async function fetchOneMedia(
   });
   const row = db
     .query(
-      `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length,
+      `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length, m.source,
               md.fetch_state, md.local_path, md.error
        FROM messages m LEFT JOIN media md ON md.message_id = m.id
        WHERE m.id = ? AND m.media_type != ''`,
     )
-    .get(messageId) as (PendingMediaRow & { error: string | null }) | undefined;
+    .get(messageId) as (PendingMediaRow & { error: string | null; source: string }) | undefined;
   if (!row) return finish("not_found");
+  if (row.source === "import") {
+    // Uploaded from a phone export: GOWA has never seen this message, so
+    // there is nothing for the gateway to download.
+    return finish(
+      "skipped",
+      "This media came from a chat export, so the gateway has no copy of it. Re-import the chat with the file attached.",
+    );
+  }
   if (isVoiceNote(row.media_type)) return finish("skipped");
   if (!mediaStorageEnabled(db)) return finish("skipped");
   if (row.fetch_state === "downloaded" && filePresent(row)) return finish("downloaded");
@@ -453,9 +467,10 @@ async function runInBackground(db: Database, config: AppConfig, client: GowaClie
 export function mediaRowFor(db: Database, messageId: string): (MediaRow & { mime: string | null; bytes: number }) | null {
   const row = db
     .query(
-      // local_path lives on the MEDIA row (0001/0008), never on messages:
-      // messages.media_path is a legacy column the sync writes NULL. Reading
-      // the wrong one made every stored file look absent to readMediaFile.
+      // local_path lives on the MEDIA row (0001/0008). The sync also
+      // mirrors the path into the legacy messages.media_path after a
+      // download, and the importer does the same, but the media row is
+      // the record of a stored file — read it from there.
       `SELECT m.id AS message_id, m.chat_jid, m.media_type, m.filename, m.file_length,
               md.local_path, md.fetch_state, md.error, md.mime, md.bytes
        FROM messages m LEFT JOIN media md ON md.message_id = m.id

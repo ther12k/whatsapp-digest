@@ -139,8 +139,8 @@ All routes except `/api/health` and `/api/auth/*` require a session.
 | `POST /api/digests/generate` | Start a digest run for one chat+month (background; poll `/api/digests`) |
 | `POST /api/digests/probe` | One tiny call per configured model — measures which answer, stores nothing |
 | `GET /api/digests/:windowId` | Stored sections + citations + provenance; `?format=md` exports masked Markdown |
-| `POST /api/import/chat` | Upload a phone chat export (`.txt`) + media files (multipart). Dedup by content hash; same store, same masking |
-| `GET /api/import/runs` | Import reports: imported / duplicates / parked lines / media matched and unmatched |
+| `POST /api/import/chat` | Upload a phone chat export (`.txt`) + media files (multipart: `file`, `chat_name`, optional `self_name`, `date_order`, `period`). Same store, same masking. An import is its own chat — nothing is merged across sources |
+| `GET /api/import/runs` | Import reports: imported / duplicates / parked lines (line + reason, never text) / media matched and unmatched |
 | `GET /api/jobs` | Real `digest_jobs` + `sync_state` + leases + recent `ops_log` |
 | `POST /api/sync/run` | Manual incremental sync (see below) |
 | `POST /api/backup` | Dated database backup (see below) |
@@ -379,13 +379,23 @@ backup/download; a daily cron still needs operator approval.**
 - **Chat-export import** is the path for a number that must never touch
   GOWA (the main number): upload the phone's "Export chat → Without media"
   `.txt` plus its media files at Settings → Chat import. Rows land in the
-  same `history.db` with `source = 'import'`; bare-phone names are hashed
-  **at import**, and dedup is by content hash (`timestamp + sender + body +
-  attachment marker`), which the GOWA sync writes too — so re-importing an
-  export, or importing a chat already synced from GOWA, adds 0 rows and is
-  reported as a duplicate. Ambiguous lines and unmatched media are listed
-  in the import report, never guessed. Verified against synthetic fixtures
-  only; a real export is needed before it can be called real-data verified.
+  same `history.db` with `source = 'import'`, and bare-phone names are
+  hashed **at import**. **An import is its own chat.** An export carries no
+  JID, so the chat lives under a key derived from its name: every month the
+  export covers lands in that one chat row, and nothing is ever merged with
+  a chat the GOWA sync collects (the report says so when both share a name).
+  Re-importing the same export adds 0 rows — dedup is by content hash
+  (`timestamp + sender + body + attachment marker`) inside the imported
+  chat. The GOWA sync and the media fetch leave imported rows alone; a
+  placeholder with no uploaded file stays `missing` until the chat is
+  re-imported with it. Date order (`d/m/y` vs `m/d/y`) is read from the
+  file's own unambiguous dates, or chosen on the form. Lines the parser
+  cannot place are parked with a line number and a reason — their text is
+  never stored — and unmatched media is listed, never guessed. One upload is
+  capped by the server's request limit (about 128 MB); a re-import with the
+  remaining files only adds what is missing. Verified against synthetic
+  fixtures only; a real export is needed before it can be called
+  real-data verified.
 - Storage: **SQLite first, one file, WAL mode** (`server/data/history.db`,
   via `DB_PATH` — a copy of the live gowa-history store, never opened in
   place) — **Turso / libSQL-ready later, NOT PGlite.** Same schema,

@@ -7,21 +7,19 @@
 // an operator can see exactly what a run did before trusting it.
 //
 // A re-import of the same export is expected and harmless: duplicates are
-// reported, not stored.
+// reported, not stored. An import is its own chat: it never merges with a
+// chat the GOWA sync collects, even under the same name.
 import { useEffect, useMemo, useState } from 'react';
 import { api, type ApiImportReport, type ApiImportRun } from '@/lib/api';
-import { Badge, Button, Input, SettingRow } from '@/components/ui/primitives';
+import { Badge, Button, Input, Select, SettingRow } from '@/components/ui/primitives';
 import { Note } from '@/components/ui/overlay';
+import { fmtMonthKey } from '@/lib/utils';
 
-function defaultPeriod(): string {
-  // The current month in Jakarta — where most exports are made.
-  const now = new Date(Date.now() + 7 * 3600_000);
-  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
-}
+type DateOrder = 'auto' | 'dmy' | 'mdy';
 
 export function ChatImportPanel() {
   const [chatName, setChatName] = useState('');
-  const [period, setPeriod] = useState(defaultPeriod());
+  const [dateOrder, setDateOrder] = useState<DateOrder>('auto');
   const [selfName, setSelfName] = useState('');
   const [textFile, setTextFile] = useState<File | null>(null);
   const [mediaFiles, setMediaFiles] = useState<File[]>([]);
@@ -47,7 +45,7 @@ export function ChatImportPanel() {
     void loadRuns();
   }, [loadRuns]);
 
-  const canSubmit = chatName.trim() !== '' && /^\d{4}-\d{2}$/.test(period) && textFile !== null && !busy;
+  const canSubmit = chatName.trim() !== '' && textFile !== null && !busy;
 
   async function submit() {
     if (!canSubmit || !textFile) return;
@@ -57,7 +55,7 @@ export function ChatImportPanel() {
     try {
       const form = new FormData();
       form.set('chat_name', chatName.trim());
-      form.set('period', period);
+      form.set('date_order', dateOrder);
       if (selfName.trim() !== '') form.set('self_name', selfName.trim());
       form.set('file', textFile);
       for (const f of mediaFiles) form.append('media', f);
@@ -71,14 +69,16 @@ export function ChatImportPanel() {
     }
   }
 
+  const covered = report ? report.months.map((m) => fmtMonthKey(m.month)).join(', ') : '';
+
   return (
     <div className="divide-y divide-line">
       <div className="py-4">
         <Note>
           Export the chat from the phone with <span className="code">Export chat → Without media</span>, then
           download the photos/docs separately and attach them here. Nothing is sent to WhatsApp: this path never
-          pairs, never sends, and the number stays off the gateway. A re-import of the same export stores nothing
-          new — duplicates are counted, not added.
+          pairs, never sends, and the number stays off the gateway. Every month the export covers is imported into
+          one chat. A re-import of the same export stores nothing new — duplicates are counted, not added.
         </Note>
       </div>
 
@@ -86,8 +86,20 @@ export function ChatImportPanel() {
         <Input value={chatName} onChange={(e) => setChatName(e.target.value)} className="w-[260px]" placeholder="e.g. M2MPD Team" />
       </SettingRow>
 
-      <SettingRow label="Month" description="The export's month (YYYY-MM). Messages outside it are parked, never stored.">
-        <Input value={period} onChange={(e) => setPeriod(e.target.value)} className="w-[120px]" placeholder="2026-11" />
+      <SettingRow
+        label="Date order"
+        description="How to read a date like 3/4/24. Auto uses the dates in the file that can only be read one way; a phone set to US order writes month first."
+      >
+        <Select<DateOrder>
+          value={dateOrder}
+          onChange={setDateOrder}
+          className="w-[220px]"
+          options={[
+            { value: 'auto', label: 'Auto-detect' },
+            { value: 'dmy', label: 'Day first (3/4/24 = 4 March)' },
+            { value: 'mdy', label: 'Month first (3/4/24 = 3 April)' },
+          ]}
+        />
       </SettingRow>
 
       <SettingRow label="Your name in the export" description={'Optional. Fills the "You:" lines so they read as a person, not "Unknown".'}>
@@ -103,7 +115,10 @@ export function ChatImportPanel() {
         />
       </SettingRow>
 
-      <SettingRow label="Media files" description="Photos, video, audio, documents. Matched to their placeholders by name, then by order.">
+      <SettingRow
+        label="Media files"
+        description="Photos, video, audio, documents. Matched by name, then by order among files of the same kind. One upload is limited to about 128 MB: import the rest in a second upload of the same export, which only adds what is missing."
+      >
         <input
           type="file"
           multiple
@@ -130,10 +145,11 @@ export function ChatImportPanel() {
       {report && (
         <div className="space-y-3 py-4">
           <Note tone={report.imported > 0 ? 'ok' : 'info'}>
-            Imported {report.imported} of {report.parsed} parsed messages into {report.chat_name} ({report.period}).
+            Imported {report.imported} of {report.parsed} parsed messages into {report.chat_name}
+            {covered ? ` (${covered})` : ''}.
             {' '}
             {report.duplicates > 0
-              ? `${report.duplicates} already present (${report.already_present.from_import} from an earlier import, ${report.already_present.from_gowa} from the live sync) — not added again.`
+              ? `${report.duplicates} already present from an earlier import — not added again.`
               : 'No duplicates found.'}
           </Note>
           <div className="flex flex-wrap gap-2">
@@ -146,16 +162,17 @@ export function ChatImportPanel() {
             <Badge tone="outline">{report.media.unmatched.length} media unmatched</Badge>
           </div>
           {report.notes.length > 0 && (
-            <Note>
+            <Note tone={report.notes.some((n) => n.includes('synced from GOWA')) ? 'warn' : 'info'}>
               Parse notes: {report.notes.join('; ')}.
             </Note>
           )}
           {report.parked.length > 0 && (
             <div className="rounded-xl border border-line bg-card-2 p-3 text-[12px] leading-relaxed text-ink-2">
               <div className="mb-1 font-medium text-ink">Parked lines (never stored as messages)</div>
+              <div className="mb-1">Open the export at these lines to see what was refused:</div>
               {report.parked.slice(0, 10).map((p, i) => (
                 <div key={`${p.line}-${i}`}>
-                  line {p.line || '?'}: {p.reason}
+                  line {p.line}: {p.reason}
                 </div>
               ))}
               {report.parked.length > 10 && <div>…and {report.parked.length - 10} more.</div>}
@@ -164,8 +181,8 @@ export function ChatImportPanel() {
           {report.media.unmatched.length > 0 && (
             <div className="rounded-xl border border-line bg-card-2 p-3 text-[12px] leading-relaxed text-ink-2">
               <div className="mb-1 font-medium text-ink">Unmatched media files (not attached to any message)</div>
-              {report.media.unmatched.slice(0, 10).map((u) => (
-                <div key={u.filename}>{u.filename} · {u.bytes} bytes</div>
+              {report.media.unmatched.slice(0, 10).map((u, i) => (
+                <div key={`${u.filename}-${i}`}>{u.filename} · {u.bytes} bytes</div>
               ))}
               {report.media.unmatched.length > 10 && <div>…and {report.media.unmatched.length - 10} more.</div>}
             </div>
@@ -179,7 +196,8 @@ export function ChatImportPanel() {
           <div className="space-y-1.5 text-[12px] text-ink-2">
             {runs.slice(0, 8).map((r) => (
               <div key={r.id} className="flex flex-wrap items-center gap-2">
-                <span className="text-ink">{r.period}</span>
+                <span className="text-ink">{r.chat_name ?? '—'}</span>
+                <Badge tone="outline">{r.period || 'no rows'}</Badge>
                 <Badge tone={r.status === 'done' ? 'ok' : 'muted'}>{r.status}</Badge>
                 <span>{r.imported} imported · {r.duplicates} duplicates · {r.parked_lines} parked · {r.media_matched} media</span>
                 <span className="text-ink-3">{String(r.created_at).slice(0, 16).replace('T', ' ')}</span>

@@ -421,6 +421,41 @@ not read authentication tables or environment variables. The `.db`
 backup download is a full copy of `history.db`, including message and
 authentication data, and requires appropriate protection.
 
+### 11.1 Imported chats (chat-export importer)
+
+Settings → Chat import uploads a phone's `Export chat` `.txt` plus its
+media files (`POST /api/import/chat`). It is the only allowed path for a
+number that must not be linked to GOWA. What an operator needs to know:
+
+- **An import is its own chat.** It never merges with a chat the GOWA sync
+  collects, even under the same name; the report warns when both exist.
+  Re-importing the same file adds 0 rows. Every month the file covers goes
+  into the one chat row, unless a `period` filter was given.
+- **Imported rows are invisible to GOWA.** The sync pulls only
+  `chats.source = 'gowa'`; the media fetch only `messages.source = 'gowa'`.
+  A placeholder with no uploaded file is `missing` and stays that way —
+  "Fetch" on it answers that the gateway has no copy. Supply the file by
+  re-importing the chat with it.
+- **A media file only attaches to a placeholder of its kind** (an image
+  placeholder takes an image file, a video a video), by name first, then by
+  order. A file that fits no placeholder is listed as unmatched — never
+  attached elsewhere.
+- **Nothing refused is stored.** A line the parser cannot place is reported
+  with its line number and reason; its text is not written to the store.
+  Open the export at that line to see what it was.
+- **Date order** is read from the file's own unambiguous dates; if the file
+  has none, day-first applies and the report says so. Pick *Month first* on
+  the form for a phone that writes `m/d/y`.
+- **One upload is capped at about 128 MB** (the server's request-body
+  limit, below the importer's own 300-file / 25 MB-per-file rules). The
+  browser says so on `413`. Split the media over several uploads of the
+  same export; each re-import only adds the files still missing.
+- Reports live in `import_runs` / `import_run_items` (counts, reasons, line
+  numbers) and are listed by `GET /api/import/runs`.
+
+Verified against synthetic fixtures only; the first real export is the
+test that matters.
+
 ## 12. Still open
 
 1. `wac.service` unit file is a systemd user unit (`~/.config/systemd/user/wac.service`,

@@ -286,6 +286,9 @@ export type ApiDigestProbe = {
 /** One chat-export import run as stored (counts only; no message bodies). */
 export type ApiImportRun = {
   id: string;
+  /** The chat's stored (already masked) name, so runs can be told apart. */
+  chat_name: string | null;
+  /** The span a run covered: one month, or `first..last`. Empty when nothing was imported. */
   period: string;
   status: string;
   parsed_messages: number;
@@ -301,19 +304,24 @@ export type ApiImportRun = {
   items: { run_id: string; kind: string; line: number | null; detail: string }[];
 };
 
-/** What POST /api/import/chat returns for one upload. */
+/** What POST /api/import/chat returns for one upload. An import is its own
+ *  chat: there is no cross-source count, because nothing is ever merged
+ *  with a chat the GOWA sync collects. */
 export type ApiImportReport = {
   ok: boolean;
   run_id: string;
   chat_jid_hash: string;
   chat_name: string;
-  period: string;
+  /** The month filter that was asked for, or null when every month was imported. */
+  period: string | null;
+  /** Each month the rows fall in, with how many rows each contributed. */
+  months: { month: string; messages: number }[];
   parsed: number;
   imported: number;
   duplicates: number;
   system_lines: number;
-  parked: { line: number; reason: string; text: string }[];
-  already_present: { count: number; from_gowa: number; from_import: number };
+  /** Where a line was refused and why. Its text is never part of a report. */
+  parked: { line: number; reason: string }[];
   media: { matched: number; stored: number; unmatched: { filename: string; bytes: number }[] };
   notes: string[];
 };
@@ -441,6 +449,15 @@ export const api = {
       body = text ? JSON.parse(text) : null;
     } catch {
       body = text;
+    }
+    if (res.status === 413) {
+      // The server (Bun) refuses the request before the app sees it, so
+      // there is no message to read. The way out is a smaller upload: a
+      // re-import of the same export only adds the files still missing.
+      throw new ApiError(
+        413,
+        'This upload is too large for one request (about 128 MB). Attach fewer media files and upload the same export again — a re-import only adds the files that are still missing.',
+      );
     }
     if (!res.ok) {
       const b = (body ?? {}) as { error?: string; message?: string };
