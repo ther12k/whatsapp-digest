@@ -95,6 +95,10 @@ export interface AppContext {
   db: Database;
 }
 
+/** The chat-export upload — the one authed route whose body is large. It
+ *  is refused before that body is parsed; see `onRequest` below. */
+const IMPORT_CHAT_PATH = "/api/import/chat";
+
 type Ctx = AppContext & {
   request: Request;
   server: { requestIP?: (req: Request) => { address: string } | null } | null;
@@ -120,11 +124,45 @@ function cookieValue(cookie: Ctx["cookie"], name: string): string | undefined {
   return typeof v === "string" ? v : undefined;
 }
 
-function currentSession(ctx: Ctx, config: AppConfig, db: Database): Session | null {
-  const raw = cookieValue(ctx.cookie, SESSION_COOKIE);
+/** The value of one cookie straight from the `Cookie` header. The parsed
+ *  cookie jar does not exist this early in a request — it comes with the
+ *  body — and Elysia exports no header parser, so this reads the header
+ *  itself. A session value is hex and a dot, which no cookie encoding
+ *  changes, so this is the string the jar would hold. */
+function cookieFromHeader(header: string | null, name: string): string | undefined {
+  for (const part of (header ?? "").split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0 || part.slice(0, eq).trim() !== name) continue;
+    let value = part.slice(eq + 1).trim();
+    if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
+    return value === "" ? undefined : value;
+  }
+  return undefined;
+}
+
+/** The session a cookie value names, or null. One definition for the
+ *  session guard and for the check that runs before an upload's body is
+ *  parsed, so the two cannot disagree about what a valid session is. */
+function sessionForCookieValue(raw: string | undefined, config: AppConfig, db: Database): Session | null {
   const token = parseSessionCookie(raw, config.sessionSecret);
-  if (!token) return null;
-  return getSession(db, token);
+  return token ? getSession(db, token) : null;
+}
+
+function currentSession(ctx: Ctx, config: AppConfig, db: Database): Session | null {
+  return sessionForCookieValue(cookieValue(ctx.cookie, SESSION_COOKIE), config, db);
+}
+
+/** The request path as the pre-parse check matches it: percent-decoding
+ *  undone and one trailing slash dropped, so no other spelling of a route
+ *  slips past that check. */
+function requestPathOf(request: Request): string {
+  let path: string;
+  try {
+    path = decodeURIComponent(new URL(request.url).pathname);
+  } catch {
+    return "";
+  }
+  return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
 }
 
 /** Content-Disposition with an ASCII fallback and the RFC 5987 encoded
@@ -341,6 +379,22 @@ export function createApp(config: AppConfig, db: Database) {
       if (token) deleteSession(db, token);
       cookie[SESSION_COOKIE]?.remove();
       return { ok: true };
+    })
+
+    // ---- before the body is parsed: the upload route ----------------------
+    // Elysia parses a request body BEFORE `beforeHandle`, so the session
+    // guard below answered an unauthenticated upload only after its whole
+    // body had been read (up to the server's request limit). `onRequest`
+    // is the one hook that runs ahead of the parse, and a Response returned
+    // from it ends the request. It exists at app level only in this
+    // Elysia, so it is scoped here to the import upload. The guard still
+    // runs after it: a request this check missed is refused by the guard
+    // exactly as before, so it can only move a refusal earlier, never
+    // remove one.
+    .onRequest(({ request }) => {
+      if (request.method !== "POST" || requestPathOf(request) !== IMPORT_CHAT_PATH) return;
+      const raw = cookieFromHeader(request.headers.get("cookie"), SESSION_COOKIE);
+      if (!sessionForCookieValue(raw, config, db)) return unauthenticatedResponse();
     })
 
     // ---- authed routes ---------------------------------------------------
@@ -917,7 +971,7 @@ export function createApp(config: AppConfig, db: Database) {
           // `ctx.body` (a plain object; a file field is a File). Reading
           // `request.formData()` here throws — the request stream has
           // already been consumed by that parser.
-          .post("/api/import/chat", async ({ body }) => {
+          .post(IMPORT_CHAT_PATH, async ({ body }) => {
             const fields = (body ?? {}) as Record<string, unknown>;
             /** One field or an array of them (repeated `media` entries). */
             const all = (name: string): unknown[] => {

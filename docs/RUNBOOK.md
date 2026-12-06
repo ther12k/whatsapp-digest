@@ -477,7 +477,8 @@ number that must not be linked to GOWA. What an operator needs to know:
   same export; each re-import only adds the files still missing. The
   importer's own size rules cannot be enforced ahead of that limit: they
   are per part, and a part's size exists only after the multipart body has
-  been parsed.
+  been parsed. A session is checked ahead of the parse, though: an upload
+  without one is refused before any of its body is read.
 - Reports live in `import_runs` / `import_run_items` (counts, reasons, line
   numbers) and are listed by `GET /api/import/runs`.
 

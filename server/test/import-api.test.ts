@@ -103,6 +103,44 @@ describe("chat-export upload", () => {
     expect(res.status).toBe(401);
   });
 
+  test("an unauthenticated upload is refused before its body is read", async () => {
+    // Not valid multipart. Were the body parsed before the session was
+    // checked, the answer would be the parser's 400; the guard's 401 shows
+    // the body was never read — whichever way the route's path is spelled.
+    const send = (path: string, headers: Record<string, string>) =>
+      fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { "content-type": "multipart/form-data; boundary=zz", ...headers },
+        body: "short, and not multipart",
+      });
+    for (const [path, headers] of [
+      ["/api/import/chat", {}],
+      ["/api/import/chat", { cookie: "wd_session=bogus" }],
+      ["/api/import/chat/", {}],
+      ["/api/import/%63hat", {}],
+    ] as const) {
+      const res = await send(path, headers);
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ error: "unauthorized", message: "Login required." });
+    }
+  });
+
+  test("the check before the parse sees the session cookie wherever it sits in the header", async () => {
+    // It reads the raw header, not the parsed cookie jar (which does not
+    // exist that early), so a session beside other cookies must still count.
+    const res = await fetch(`${base}/api/import/chat`, {
+      method: "POST",
+      headers: { cookie: `theme=dark; ${cookie}; locale=id` },
+      body: form(
+        { chat_name: "Synthetic cookie among others" },
+        [],
+        "[1/11/24, 09.00.00] Synthetic Alice: synthetic line beside other cookies",
+      ),
+    });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { imported: number }).imported).toBe(1);
+  });
+
   test("the upload returns a report with imported / duplicates / media counts", async () => {
     const { res, json } = await upload(
       form({ chat_name: "Synthetic imported", self_name: "Synthetic account" }, [{ field: "media", filename: "SYNTHETIC-PHOTO.png", bytes: PNG }], EXPORT),
