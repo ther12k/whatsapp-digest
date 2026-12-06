@@ -42,7 +42,7 @@ import type { Database } from "bun:sqlite";
 import type { AppConfig } from "./config";
 import { messageContentHash, newId, nowIso, opsLog, sha256Hex } from "./db";
 import { maskPhoneName } from "./export";
-import { mediaPathFor, mediaStorageEnabled, sniffMime } from "./media";
+import { filePresent, mediaPathFor, mediaStorageEnabled, sniffMime } from "./media";
 import {
   classOfExtension,
   classOfMedia,
@@ -98,7 +98,11 @@ export interface ImportReport {
   system: { line: number }[];
   parked: { line: number; reason: string }[];
   media: {
+    /** Placeholders this upload supplied a file for — whether the message
+     *  is new, was still missing its file, or already had it. */
     matched: number;
+    /** Files this run wrote to disk. A file that was already stored is
+     *  neither rewritten nor counted again. */
     stored: number;
     unmatched: { filename: string; bytes: number }[];
   };
@@ -317,12 +321,43 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
        VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'import', 'chat-export', 'import', ?)`,
     );
 
+    // Which of the in-scope messages are already stored, and which of those
+    // already have their file — decided before any file is picked. A
+    // placeholder whose file is stored must not take one: it may be the
+    // file a message still missing its own is waiting for.
+    const contentHashOf = (m: ParsedMessage): string =>
+      messageContentHash({
+        timestamp: m.timestamp,
+        // The exporting phone's owner is the same person whatever name the
+        // operator typed this time, so own messages hash a fixed token:
+        // re-importing with another (or no) self name is still a duplicate.
+        senderName: m.fromMe ? "\u0000self" : maskedName(m.senderName),
+        content: m.content,
+        // The ATTACHMENT MARKER, not the uploaded file's name: the same
+        // message on a re-upload may arrive with no media files, or the
+        // operator may rename a file, and neither makes it a new message.
+        filename: m.media ? `${m.media.kind}:${m.media.filename ?? ""}` : null,
+      });
+    const priorIds = new Map<number, string>();
+    const keepsFile = new Set<number>();
+    const hashes = inScope.map((m, i) => {
+      const hash = contentHashOf(m);
+      const prior = exists.get(chatJid, hash) as { id: string } | null;
+      if (prior) {
+        priorIds.set(i, prior.id);
+        if (m.media && fileStoredFor(db, prior.id)) keepsFile.add(i);
+      }
+      return hash;
+    });
+
     // A file whose name the export wrote belongs to the message that
     // named it. Reserve those first, so an unnamed placeholder (iOS
     // `<Media omitted>`) cannot take a named attachment's file by coming
-    // first in time order.
+    // first in time order. A message whose file is stored reserves nothing:
+    // the name may be one two attachments share, and the other is missing.
     const reserved = new Map<number, number>();
     inScope.forEach((m, i) => {
+      if (keepsFile.has(i)) return;
       const name = m.media?.filename;
       if (!name) return;
       const named = (byName.get(normFile(name)) ?? []).find((idx) => !used[idx]);
@@ -333,32 +368,30 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
     });
 
     for (const [i, m] of inScope.entries()) {
+      const month = m.timestamp.slice(0, 7);
+      tally.set(month, (tally.get(month) ?? 0) + 1);
+      // Stored already, file included. Whatever this upload carries for it
+      // is accounted for after the loop, from the files left over.
+      if (keepsFile.has(i)) {
+        report.duplicates += 1;
+        continue;
+      }
       const senderName = m.fromMe ? selfName : maskedName(m.senderName);
       const media = m.media;
       const picked = media ? (reserved.get(i) ?? pickMedia(media)) : null;
       const file = picked === null ? null : files[picked]!;
       const filename = file?.filename ?? media?.filename ?? null;
-      const hash = messageContentHash({
-        timestamp: m.timestamp,
-        // The exporting phone's owner is the same person whatever name the
-        // operator typed this time, so own messages hash a fixed token:
-        // re-importing with another (or no) self name is still a duplicate.
-        senderName: m.fromMe ? "\u0000self" : senderName,
-        content: m.content,
-        // The ATTACHMENT MARKER, not the uploaded file's name: the same
-        // message on a re-upload may arrive with no media files, or the
-        // operator may rename a file, and neither makes it a new message.
-        filename: media ? `${media.kind}:${media.filename ?? ""}` : null,
-      });
-      const month = m.timestamp.slice(0, 7);
-      tally.set(month, (tally.get(month) ?? 0) + 1);
-      const prior = exists.get(chatJid, hash) as { id: string } | null;
-      if (prior) {
+      const hash = hashes[i]!;
+      const priorId = priorIds.get(i) ?? null;
+      if (priorId !== null) {
         report.duplicates += 1;
         // A stored row that has no file yet can still gain one from this upload.
-        if (media && file && storeMedia) {
-          const stored = storeMediaFile(db, config, chatJid, prior.id, file, media, created);
-          if (stored) report.media.stored += 1;
+        if (media && file) {
+          report.media.matched += 1;
+          if (storeMedia) {
+            const stored = storeMediaFile(db, config, chatJid, priorId, file, media, created);
+            if (stored) report.media.stored += 1;
+          }
         }
         continue;
       }
@@ -393,6 +426,13 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
           ).run(messageId);
         }
       }
+    }
+    // Files left over once every message that needed one has been served
+    // belong to placeholders whose file an earlier import stored. They are
+    // counted as matched — that is what they are — and nothing is written.
+    for (const i of keepsFile) {
+      const media = inScope[i]!.media;
+      if (media && pickMedia(media) !== null) report.media.matched += 1;
     }
     report.months = [...tally].sort(([a], [b]) => a.localeCompare(b)).map(([month, messages]) => ({ month, messages }));
 
@@ -470,8 +510,11 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
  *  half a row behind. That is why every path this call CREATES goes into
  *  `created` — the caller removes all of them if the run fails after this
  *  point — and why a file created here is removed again if its rows then
- *  cannot be written. A file that was already stored for the message (a
- *  re-import) is overwritten in place and is not this run's to remove. */
+ *  cannot be written. The caller never asks this for a message whose file
+ *  is already stored (see `fileStoredFor`), so a write is always a new
+ *  message's file, or a late one for a placeholder that had none. Should
+ *  the path exist anyway — a file left by a crashed run, with no row that
+ *  says so — it is overwritten in place and is not this run's to remove. */
 function storeMediaFile(
   db: Database,
   config: AppConfig,
@@ -523,6 +566,15 @@ function storeMediaFile(
     ).run(messageId, createdHere ? 1 : 0);
     return false;
   }
+}
+
+/** True when the message's media row says a file is stored and the file is
+ *  where the row says. Such a placeholder is left alone by a re-import. */
+function fileStoredFor(db: Database, messageId: string): boolean {
+  const row = db
+    .query("SELECT local_path FROM media WHERE message_id = ? AND fetch_state = 'downloaded'")
+    .get(messageId) as { local_path: string | null } | null;
+  return row !== null && filePresent(row);
 }
 
 /** Remove a media file a failed run wrote. It must not hide the error that

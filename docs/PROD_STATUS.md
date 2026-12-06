@@ -151,8 +151,15 @@ downloads the media files separately, and uploads both at
   the matched file. Extra files are listed as unmatched; a placeholder with
   no uploaded file is recorded as `missing` until the chat is re-imported
   with it.
+- **A stored file is never rewritten by a re-import.** A placeholder whose
+  file is already stored is left alone: it takes no file from the new
+  upload, so a file meant for a placeholder that is still `missing` goes to
+  that one. A file the upload carries for an already-stored placeholder is
+  counted as matched, not as stored. (Until 2026-12-07 a re-import rewrote
+  every stored file, counted each as stored again, and let a stored
+  placeholder take the file a missing one was waiting for.)
 - **Status: synthetic verification only.** The parser and importer are
-  covered by 60 backend tests against synthetic fixtures (38 parser +
+  covered by 63 backend tests against synthetic fixtures (41 parser +
   engine, 16 API, 6 proving the GOWA paths never touch imported rows) and
   3 browser tests (the report and its notification line numbers, the
   `413` message, and the app loading with an imported chat in the store).
@@ -306,7 +313,7 @@ Applied since the audit (verified live 2026-12-06):
 
 ## Test layers
 
-1. `cd server && bun test` — 161 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 164 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
 2. `npx playwright test --config playwright.config.ts` — 15 pass across
    three specs, and each test also passes in isolation (`-g <name>`):
