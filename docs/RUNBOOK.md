@@ -460,6 +460,11 @@ number that must not be linked to GOWA. What an operator needs to know:
   placeholder takes an image file, a video a video), by name first, then by
   order. A file that fits no placeholder is listed as unmatched — never
   attached elsewhere.
+- **A re-import leaves a stored file alone.** A placeholder whose file is
+  already stored is not rewritten and takes no file from the new upload, so
+  a file meant for a placeholder that is still `missing` goes to that one.
+  The report counts a file that arrived for an already-stored placeholder
+  as matched, not as stored.
 - **Nothing refused is stored.** A line the parser cannot place is reported
   with its line number and reason; its text is not written to the store.
   Open the export at that line to see what it was. A **notification line**

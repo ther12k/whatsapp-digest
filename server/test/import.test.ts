@@ -29,6 +29,9 @@ const PNG = Uint8Array.from(
   (c) => c.charCodeAt(0),
 );
 const PDF = new TextEncoder().encode("%PDF-1.4 synthetic");
+// A 1x1 GIF, generated for the test: a second valid image, so a file that
+// is rewritten with different bytes cannot pass for an untouched one.
+const GIF = Uint8Array.from(atob("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"), (c) => c.charCodeAt(0));
 // Bytes no sniffer recognises, so the file's class comes from its name.
 const OPAQUE_MP4 = new TextEncoder().encode("synthetic placeholder bytes for a video file");
 
@@ -498,13 +501,98 @@ describe("chat import", () => {
     const second = importChatExport(db, config, { chatName: "Synthetic late media", text, media: [{ filename: "late.png", bytes: PNG }] });
     expect(second.imported).toBe(0);
     expect(second.duplicates).toBe(1);
-    expect(second.media).toMatchObject({ matched: 0, stored: 1, unmatched: [] });
+    expect(second.media).toMatchObject({ matched: 1, stored: 1, unmatched: [] });
     const row = db.query("SELECT fetch_state, local_path FROM media WHERE message_id = (SELECT id FROM messages WHERE chat_jid = ?)").get(jid) as {
       fetch_state: string;
       local_path: string;
     };
     expect(row.fetch_state).toBe("downloaded");
     expect(readFileSync(row.local_path).byteLength).toBe(PNG.byteLength);
+  });
+
+  /** Each stored file's path and bytes, oldest message first. */
+  const storedFilesOf = (jid: string) =>
+    (
+      db
+        .query("SELECT md.local_path, md.fetch_state FROM media md JOIN messages m ON m.id = md.message_id WHERE m.chat_jid = ? ORDER BY m.timestamp")
+        .all(jid) as { local_path: string | null; fetch_state: string }[]
+    ).map((r) => ({ path: r.local_path, state: r.fetch_state, bytes: r.local_path ? [...readFileSync(r.local_path)] : null }));
+
+  test("a re-import neither rewrites a stored file nor counts it again", () => {
+    const chatName = "Synthetic re-import media";
+    const jid = importChatJid(chatName);
+    const text = [
+      "[1/11/24, 09.00.00] Synthetic Alice: image omitted",
+      "[2/11/24, 09.01.00] Synthetic Bob: report.pdf • 2 pages omitted",
+    ].join("\n");
+    const first = importChatExport(db, config, {
+      chatName,
+      text,
+      media: [
+        { filename: "a.png", bytes: PNG },
+        { filename: "report.pdf", bytes: PDF },
+      ],
+    });
+    expect(first.media).toMatchObject({ matched: 2, stored: 2, unmatched: [] });
+    const before = storedFilesOf(jid);
+    // The same names with DIFFERENT bytes: a rewrite would show.
+    const changedPdf = new TextEncoder().encode("%PDF-1.7 synthetic, changed");
+    const again = importChatExport(db, config, {
+      chatName,
+      text,
+      media: [
+        { filename: "a.png", bytes: GIF },
+        { filename: "report.pdf", bytes: changedPdf },
+      ],
+    });
+    expect(again.imported).toBe(0);
+    expect(again.duplicates).toBe(2);
+    // Both files matched their placeholders and both were stored already:
+    // nothing is written a second time, so nothing is counted a second time.
+    expect(again.media).toMatchObject({ matched: 2, stored: 0, unmatched: [] });
+    expect(storedFilesOf(jid)).toEqual(before);
+  });
+
+  test("a file uploaded for a placeholder still missing its file goes to that placeholder", () => {
+    const chatName = "Synthetic late second file";
+    const jid = importChatJid(chatName);
+    const text = [
+      "[1/11/24, 09.00.00] Synthetic Alice: image omitted",
+      "[1/11/24, 09.01.00] Synthetic Bob: image omitted",
+    ].join("\n");
+    const first = importChatExport(db, config, { chatName, text, media: [{ filename: "first.png", bytes: PNG }] });
+    expect(first.media).toMatchObject({ matched: 1, stored: 1, unmatched: [] });
+    // The operator now uploads the image the second message is missing. It
+    // must not land on the first message, which comes earlier in time order
+    // and already has its file.
+    const second = importChatExport(db, config, { chatName, text, media: [{ filename: "second.gif", bytes: GIF }] });
+    const rows = storedFilesOf(jid);
+    expect(rows.map((r) => r.state)).toEqual(["downloaded", "downloaded"]);
+    expect(rows[0]!.bytes).toEqual([...PNG]);
+    expect(rows[1]!.bytes).toEqual([...GIF]);
+    expect(second.media).toMatchObject({ matched: 1, stored: 1, unmatched: [] });
+  });
+
+  test("a file a missing placeholder is waiting for is not taken by one that already has its file", () => {
+    const chatName = "Synthetic same-name attachments";
+    const jid = importChatJid(chatName);
+    // Two iOS attachments that share a name.
+    const text = [
+      "[01/11/2024, 9:00:00 AM] Synthetic Alice: <attached: PHOTO-SAME.jpg>",
+      "[01/11/2024, 9:01:00 AM] Synthetic Bob: <attached: PHOTO-SAME.jpg>",
+    ].join("\n");
+    importChatExport(db, config, { chatName, text, media: [] });
+    // One file arrives; it goes to the first message missing it.
+    const second = importChatExport(db, config, { chatName, text, media: [{ filename: "PHOTO-SAME.jpg", bytes: PNG }] });
+    expect(second.media).toMatchObject({ matched: 1, stored: 1, unmatched: [] });
+    // The second message's file comes under the same name. The first
+    // message's placeholder must leave it alone.
+    const third = importChatExport(db, config, { chatName, text, media: [{ filename: "PHOTO-SAME.jpg", bytes: GIF }] });
+    const rows = storedFilesOf(jid);
+    expect(rows.map((r) => r.state)).toEqual(["downloaded", "downloaded"]);
+    expect(rows[0]!.bytes).toEqual([...PNG]);
+    expect(rows[1]!.bytes).toEqual([...GIF]);
+    expect(third.media).toMatchObject({ matched: 1, stored: 1, unmatched: [] });
   });
 
   test("a second chat with a different name never merges into the first", () => {

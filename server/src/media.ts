@@ -210,7 +210,7 @@ export async function fetchMediaForMessage(
   }
 }
 
-function filePresent(row: { local_path: string | null }): boolean {
+export function filePresent(row: { local_path: string | null }): boolean {
   if (!row.local_path) return false;
   try {
     return existsSync(row.local_path) && statSync(row.local_path).isFile();
