@@ -156,11 +156,15 @@ test("the chat import panel takes an export and shows the countable report", asy
   await login(page);
   await openChatImport(page);
   await expect(page.getByRole("heading", { name: /chat import/i }).first()).toBeVisible();
+  // The name is what the import is filed under, and the form says so: the
+  // same name for every export of one chat, or the months land in two chats.
+  await expect(page.getByText(/use the same name for every export of one chat/i)).toBeVisible();
   // Fill the form the way an operator does.
   await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic browser import");
   const exportText = [
     "[1/11/24, 09.00.12] Synthetic Alice: fixtureterm: browser import line",
     "[1/11/24, 09.01.00] Synthetic Bob: image omitted",
+    "[1/11/24, 09.02.00] Synthetic Alice changed the group icon",
   ].join("\n");
   await page.locator('input[type="file"]').first().setInputFiles({
     name: "synthetic-export.txt",
@@ -171,9 +175,36 @@ test("the chat import panel takes an export and shows the countable report", asy
   // The report is countable and says what happened.
   await expect(page.getByText(/Imported 2 of 2 parsed messages/i)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(/2 parsed/i).first()).toBeVisible();
+  // The third line is a notification: counted, with its line number listed
+  // so it can be checked in the export — and its text is not on screen.
+  await expect(page.getByText(/1 system lines/i)).toBeVisible();
+  await expect(page.getByText(/Notification lines \(counted, never stored as messages\)/i)).toBeVisible();
+  await expect(page.getByText(/^lines 3$/)).toBeVisible();
+  await expect(page.getByText("changed the group icon")).toHaveCount(0);
   // Re-importing the same export reports duplicates instead of adding rows.
   await page.getByRole("button", { name: /^import chat$/i }).click();
   await expect(page.getByText(/2 already present/i)).toBeVisible({ timeout: 20_000 });
+});
+
+test("an upload the server refuses for its size says why and what to do", async ({ page }) => {
+  // Bun answers a body over its limit with a bare 413 before the app ever
+  // sees the request. Sending a real 128 MB body would be slow and prove
+  // no more: that status is all the browser gets, so that is simulated.
+  await login(page);
+  await openChatImport(page);
+  await page.route("**/api/import/chat", (route) => route.fulfill({ status: 413, body: "" }));
+  await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic too large");
+  await page.locator('input[type="file"]').first().setInputFiles({
+    name: "synthetic-export.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("[1/11/24, 09.00.00] Synthetic Alice: synthetic line", "utf8"),
+  });
+  await page.getByRole("button", { name: /^import chat$/i }).click();
+  // The reason and the way out, where a dead button would otherwise be.
+  await expect(page.getByText(/too large for one request/i)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/Attach fewer media files and upload the same export again/i)).toBeVisible();
+  // The form is usable again: it is not stuck on "Importing…".
+  await expect(page.getByRole("button", { name: /^import chat$/i })).toBeEnabled();
 });
 
 test("the app still loads once a chat has been imported, and the chat reads with its names", async ({ page }) => {

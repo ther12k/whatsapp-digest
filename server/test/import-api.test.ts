@@ -233,6 +233,47 @@ describe("chat-export upload", () => {
     expect(media).toEqual({ fetch_state: "missing", error: "no media file was uploaded for this placeholder" });
   });
 
+  test("a fetch of an imported file that IS stored acknowledges it instead of refusing", async () => {
+    await upload(
+      form({ chat_name: "Synthetic media stored" }, [{ field: "media", filename: "SYNTHETIC-STORED.png", bytes: PNG }], "[1/11/24, 09.00.00] Synthetic Alice: image omitted"),
+    );
+    const stored = db
+      .query("SELECT id FROM messages WHERE chat_jid = ? AND media_type = 'image'")
+      .get(importChatJid("Synthetic media stored")) as { id: string };
+    const res = await fetch(`${base}/api/media/${encodeURIComponent(stored.id)}/fetch`, { method: "POST", ...auth() });
+    // 200 — not the 409 "re-import the chat" that a placeholder with no
+    // file is answered with. The file is already there.
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; state: string; error: string | null };
+    expect(body).toMatchObject({ ok: true, state: "downloaded", error: null });
+  });
+
+  test("the report lists the lines treated as notifications, and never what they said", async () => {
+    const text = [
+      "[1/11/24, 09.00.00] Synthetic Alice changed the group icon",
+      "[1/11/24, 09.01.00] Synthetic Bob: synthetic line beside a notification",
+      "[1/11/24, 09.02.00] You missed a voice call",
+    ].join("\n");
+    const { res, json } = await upload(form({ chat_name: "Synthetic notification lines" }, [], text));
+    expect(res.status).toBe(200);
+    expect(json?.imported).toBe(1);
+    // Line numbers to open the export at — so the count can be spot-checked.
+    expect(json?.system_lines).toBe(2);
+    expect(json?.system).toEqual([{ line: 1 }, { line: 3 }]);
+    // The numbers travel; the text does not. Not in the report…
+    expect(JSON.stringify(json)).not.toContain("changed the group icon");
+    expect(JSON.stringify(json)).not.toContain("missed a voice call");
+    // …not in the run's stored items, not in the messages.
+    const items = JSON.stringify(
+      db.query("SELECT kind, line, detail FROM import_run_items WHERE run_id = ?").all(String(json?.run_id)),
+    );
+    const messages = JSON.stringify(db.query("SELECT content FROM messages WHERE chat_jid = ?").all(importChatJid("Synthetic notification lines")));
+    expect(items).not.toContain("changed the group icon");
+    expect(items).not.toContain("missed a voice call");
+    expect(messages).not.toContain("changed the group icon");
+    expect(messages).not.toContain("missed a voice call");
+  });
+
   test("an imported chat is listed as imported, not as part of the GOWA sync scope", async () => {
     const res = await fetch(`${base}/api/chats`, auth());
     const body = (await res.json()) as { chats: Record<string, unknown>[] };
@@ -246,6 +287,7 @@ describe("chat-export upload", () => {
   });
 
   test("a malformed upload is refused with a message, not a crash", async () => {
+    const runsBefore = (db.query("SELECT COUNT(*) AS c FROM import_runs").get() as { c: number }).c;
     const noFile = await upload(form({ chat_name: "Synthetic" }, [], null));
     expect(noFile.res.status).toBe(400);
     expect(String(noFile.json?.error)).toBe("bad_upload");
@@ -255,6 +297,10 @@ describe("chat-export upload", () => {
     const badOrder = await upload(form({ chat_name: "Synthetic", date_order: "sideways" }, [], EXPORT));
     expect(badOrder.res.status).toBe(400);
     expect(String(badOrder.json?.error)).toBe("bad_upload");
+    // Each was refused before anything ran: no run is stored, and no chat
+    // row exists for the name the uploads carried.
+    expect((db.query("SELECT COUNT(*) AS c FROM import_runs").get() as { c: number }).c).toBe(runsBefore);
+    expect((db.query("SELECT COUNT(*) AS c FROM chats WHERE name = 'Synthetic'").get() as { c: number }).c).toBe(0);
   });
 
   test("an oversized export is refused by its size", async () => {

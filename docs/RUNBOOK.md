@@ -430,26 +430,54 @@ number that must not be linked to GOWA. What an operator needs to know:
 - **An import is its own chat.** It never merges with a chat the GOWA sync
   collects, even under the same name; the report warns when both exist.
   Re-importing the same file adds 0 rows. Every month the file covers goes
-  into the one chat row, unless a `period` filter was given.
+  into the one chat row, unless a `period` filter was given. The chat is
+  keyed on the **name as typed** (case and whitespace runs ignored), so one
+  chat must be given the same name every time — and two different chats
+  given one name become one chat. Type the name the same way on each
+  import.
+- **The key changed once, with no migration — leave it so.** PR #11 keyed a
+  chat on month + name, PR #12 on the name alone. Nothing was swept or
+  re-keyed, on purpose: the live store held 0 import runs and 0 imported
+  rows when the key changed (2026-12-06, read before the deploy), nothing
+  deletes imported rows, so no backup holds any either, and a sweep could
+  not tell an old-scheme row from a new one — a phone-named chat stores
+  its name hashed. Do not add detection code or a migration for it.
 - **Imported rows are invisible to GOWA.** The sync pulls only
   `chats.source = 'gowa'`; the media fetch only `messages.source = 'gowa'`.
   A placeholder with no uploaded file is `missing` and stays that way —
   "Fetch" on it answers that the gateway has no copy. Supply the file by
-  re-importing the chat with it.
+  re-importing the chat with it. On an imported file that **is** stored,
+  "Fetch" answers that the file is there; the gateway is not asked.
+- **Imported rows have no sender JID** — an export carries none — so the
+  reader knows a sender by the name the importer stored. "You:" lines read
+  as `Unknown` unless a self name was typed on the form.
+- **A failed run stores nothing, files included.** Media files are written
+  inside the run's transaction and are removed again if the run fails
+  after writing them, or if their database rows cannot be written (that
+  message then shows its media as `failed`). Nothing on disk is left
+  without a row.
 - **A media file only attaches to a placeholder of its kind** (an image
   placeholder takes an image file, a video a video), by name first, then by
   order. A file that fits no placeholder is listed as unmatched — never
   attached elsewhere.
 - **Nothing refused is stored.** A line the parser cannot place is reported
   with its line number and reason; its text is not written to the store.
-  Open the export at that line to see what it was.
+  Open the export at that line to see what it was. A **notification line**
+  (a timestamp with no sender) is counted the same way: the report after
+  the import lists its line number so the count can be checked in the
+  export, and what it said is neither stored nor returned. Those numbers
+  are in the report on screen only; they are not written to
+  `import_run_items`.
 - **Date order** is read from the file's own unambiguous dates; if the file
   has none, day-first applies and the report says so. Pick *Month first* on
   the form for a phone that writes `m/d/y`.
 - **One upload is capped at about 128 MB** (the server's request-body
   limit, below the importer's own 300-file / 25 MB-per-file rules). The
   browser says so on `413`. Split the media over several uploads of the
-  same export; each re-import only adds the files still missing.
+  same export; each re-import only adds the files still missing. The
+  importer's own size rules cannot be enforced ahead of that limit: they
+  are per part, and a part's size exists only after the multipart body has
+  been parsed.
 - Reports live in `import_runs` / `import_run_items` (counts, reasons, line
   numbers) and are listed by `GET /api/import/runs`.
 

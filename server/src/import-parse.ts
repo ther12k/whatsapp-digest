@@ -22,7 +22,11 @@
 // SENDER RULE: every message in an export is written "sender: body". A
 // timestamped line WITHOUT that prefix is a notification (call, group
 // change, deleted message, …) in whatever language the phone uses, so it
-// is counted as a system line and never stored as a message.
+// is counted as a system line and never stored as a message. A separator
+// that cannot be a sender (a name of 65 characters or more, an empty one)
+// does not make a notification: the line stays a message without a sender,
+// because a notification's text is never stored and a real message from
+// someone with a long name must not be lost that way.
 //
 // DATE ORDER: `d/m/yy` cannot say whether it is day- or month-first. A
 // date with one field above 12 settles itself. For the rest the order is
@@ -300,17 +304,24 @@ function resolveDateOrder(lines: string[], requested: DateOrder): { order: Resol
     else if (second > 12 && first <= 12) mdyOnly += 1;
   }
   if (requested !== "auto") {
+    // A date with a field above 12 is read as written whatever the order:
+    // the choice applies to the other dates only. Stamps that contradict
+    // it are a sign the choice may be wrong for those.
     const contradicting = requested === "dmy" ? mdyOnly : dmyOnly;
+    const chosen = requested === "dmy" ? "day" : "month";
+    const other = requested === "dmy" ? "month" : "day";
     return {
       order: requested,
       note:
         contradicting > 0
-          ? `${contradicting} timestamp(s) in the file can only be ${requested === "dmy" ? "month" : "day"}-first; those were read that way`
+          ? `${contradicting} timestamp(s) in the file can only be ${other}-first: those settle themselves whatever order is chosen, so check that ${chosen}-first is right for the rest of the file`
           : null,
     };
   }
   if (mdyOnly > dmyOnly) {
-    return { order: "mdy", note: `dates read month-first: ${mdyOnly} timestamp(s) in the file can only be month-first` };
+    return dmyOnly > 0
+      ? { order: "mdy", note: `the file mixes date orders (${mdyOnly} month-only, ${dmyOnly} day-only); ambiguous dates were read month-first` }
+      : { order: "mdy", note: `dates read month-first: ${mdyOnly} timestamp(s) in the file can only be month-first` };
   }
   if (dmyOnly > 0) {
     return mdyOnly > 0
@@ -420,6 +431,11 @@ export function parseExport(text: string, opts: ParseOptions = {}): ParseResult 
       body = "";
       hasSender = true;
     }
+    // A separator that is present but cannot be a sender — a name of 65
+    // characters or more, an empty one, an "http:" in the body — leaves
+    // the line a MESSAGE without a sender, whole. It is not treated as a
+    // notification: notification text is never stored, so that would
+    // delete a real message from someone with a long name.
     if (!hasSender && sep === -1) {
       // No "sender: " anywhere: a notification line, in any language.
       out.system.push({ line: lineNo, timestamp: iso(stamp), text: body.slice(0, 300) });

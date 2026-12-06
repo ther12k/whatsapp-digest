@@ -71,31 +71,68 @@ downloads the media files separately, and uploads both at
   reader, search and exports as any other chat. Imported chats carry
   `messages.source = 'import'` and a derived chat key (`import:<hash>`),
   because a `.txt` export carries no JID and inventing one would be a guess.
+- **Imported rows have no `sender_jid`** (again: an export carries none).
+  The browser keys their senders by the stored name instead, and a row with
+  no name at all ("You:" when no self name was given) reads as `Unknown`.
+  Until 2026-12-06 it hashed the missing JID and threw, so **the first
+  import left the whole app on "Could not load the live archive"** — with
+  no delete path to undo it. The live store had no imported chat at the
+  time, so nobody hit it. Its browser test now imports a chat, reloads,
+  and opens it in the reader.
 - **An import is its own chat.** The key is derived from the chat name
   alone, so every month an export covers lands in one chat row. Nothing is
   merged with a chat the GOWA sync collects: an export of a chat that GOWA
   also syncs becomes a second chat holding the same messages, and the
   report says so when the names match. (PR #11 documented the opposite —
   that an export of a synced chat adds 0 rows. Its test passed only
-  because it seeded the GOWA row under the importer's key.)
+  because it seeded the GOWA row under the importer's key.) The name is
+  normalised before it is hashed — case, surrounding space, runs of
+  whitespace inside it — because it is typed by hand each time: `My  Group`
+  and `My Group` are one chat. Two different chats given one name are one
+  chat too; the form says so. The key scheme changed from PR #11's (month
+  + name) with **no migration**: the live store held 0 import runs and 0
+  imported rows when it changed (read before the deploy), nothing deletes
+  imported rows, so no backup holds any either, and a sweep could not tell
+  an old-scheme row from a new one (a phone-named chat stores its name
+  hashed).
 - **Dedup is by content hash** (`timestamp + sender + body + attachment
   marker`) inside the imported chat: re-importing the same export adds 0
   rows, whatever self name is typed the second time.
 - **Masking happens at import**, not at export: a bare-phone sender or
   chat name is hashed before the row is written. A line the parser refuses
   is reported with its line number and reason only — its text is never
-  stored, not even in the import report tables.
+  stored, not even in the import report tables. A notification line is
+  reported the same way, by **line number**, so the count can be checked
+  against the export; what it said is neither stored nor returned.
+- **A failed run stores nothing — rows or files.** Media files are written
+  inside the run's transaction. A run that fails after writing one removes
+  it again (a rollback cannot reach the filesystem), and so does a file
+  whose database rows cannot be written; that message's media row then
+  says `failed` and points nowhere.
 - **The GOWA paths leave imported rows alone.** The sync pulls only
   `chats.source = 'gowa'` and the media fetch only
   `messages.source = 'gowa'`. (PR #11 shipped without that: after the
   first import every sync asked GOWA for each imported chat and retried
-  every imported `missing` file against it, on every run.)
+  every imported `missing` file against it, on every run.) "Fetch" on an
+  imported placeholder with no file answers that the gateway has no copy;
+  on one whose file is stored it says the file is there and asks the
+  gateway for nothing.
+- The size rules (8 MB of text, 25 MB per file, 300 files) run **after**
+  the framework has parsed the multipart body and before the handler copies
+  a part out of it. They cannot run earlier: a part's size exists only
+  after the parse, and a chunked upload carries no `Content-Length` for a
+  pre-parse hook to read. What bounds memory before that point is Bun's own
+  request limit (about 128 MB), which Bun enforces before the app is called
+  whenever the request states its size.
 - Parsing handles Android (`[1/11/24, 09.00.12]`, `1/11/24, 09.00 -`) and
   iOS (`[01/11/2024, 09:00:12]`, 12-hour with AM/PM) timestamps,
   multi-line bodies, media placeholders, and lines the phone prefixes with
   a direction mark. A timestamped line with no sender is a notification in
-  any language. **Anything ambiguous is parked** with its line number —
-  never guessed.
+  any language — unless it has a separator that cannot be a sender (a name
+  of 65 characters or more, an empty one): that line stays a **message
+  without a sender**, because a notification's text is never stored and a
+  real message from someone with a long name must not be lost that way.
+  **Anything ambiguous is parked** with its line number — never guessed.
 - Date order (`d/m/y` vs `m/d/y`) is read from the file's own unambiguous
   dates, else day-first, and the report says which applied. The form can
   force either order. An optional month filter parks every other month.
@@ -106,10 +143,12 @@ downloads the media files separately, and uploads both at
   no uploaded file is recorded as `missing` until the chat is re-imported
   with it.
 - **Status: synthetic verification only.** The parser and importer are
-  covered by 49 tests against synthetic fixtures (32 parser + engine, 12
-  API, 5 proving the GOWA paths never touch imported rows). They have
-  **not** been run against a real phone export — that needs Rizky's `.txt`
-  plus media folder.
+  covered by 58 backend tests against synthetic fixtures (38 parser +
+  engine, 14 API, 6 proving the GOWA paths never touch imported rows) and
+  3 browser tests (the report and its notification line numbers, the
+  `413` message, and the app loading with an imported chat in the store).
+  They have **not** been run against a real phone export — that needs
+  Rizky's `.txt` plus media folder.
 
 ## Digest generation
 
@@ -234,11 +273,20 @@ Flags (checked against the upstream README at `v9.12.0`):
 
 Applied since the audit (verified live 2026-12-06):
 
-- The container was recreated at **2026-12-05 23:36 UTC** and now runs
-  `rest --auto-download-media=false --presence-pulse-enabled=false`. The
-  change was made outside the session that wrote the audit.
-- The session survived the recreate: health reports GOWA connected,
-  `RestartCount: 0`, no re-pair. Files already under `storages/` stay.
+- The container was recreated at **2026-12-05 23:36 UTC** by **Dudut**,
+  after Rizky's approval, and now runs
+  `rest --auto-download-media=false --presence-pulse-enabled=false`.
+- The session survived the recreate: it auto-connected, health reports GOWA
+  connected, `RestartCount: 0`, no re-pair. Files already under
+  `storages/` stay. (Re-read 2026-12-06: the container was created at
+  23:36:25 UTC and has not restarted since.)
+- **Any future recreate must use `:Z` on the `./storages` and `./statics`
+  bind mounts.** The host runs SELinux enforcing, and without `:Z` the
+  container crash-loops on the labels (per Rizky's note, the first recreate
+  without it looped 261 times). As of 2026-12-06 both directories carry the
+  private label `:Z` produces (`container_file_t` with per-container
+  categories); `podman inspect` lists only `rbind` for them, so the label
+  on the directory — not the inspect output — is what confirms it.
 - Upstream `docs/media-storage.md`: with auto-download off, explicit REST
   media downloads "do not stop", so the app's on-demand fetch should keep
   working. **Not yet exercised on the live pair** — nothing was pending
@@ -249,14 +297,16 @@ Applied since the audit (verified live 2026-12-06):
 
 ## Test layers
 
-1. `cd server && bun test` — 150 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 159 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
-2. `npx playwright test --config playwright.config.ts` — 13 pass across
+2. `npx playwright test --config playwright.config.ts` — 15 pass across
    three specs, and each test also passes in isolation (`-g <name>`):
    setup happens once in `beforeAll` through the API, every test gets its
    own page fixture, and each backend removes its temp directory on
-   shutdown. `setup.spec.ts` owns the first-run form, the chat-import panel has its
-   own browser test in `app.spec.ts`, `delta-save.spec.ts`
+   shutdown. `setup.spec.ts` owns the first-run form; `app.spec.ts` has
+   three chat-import browser tests (the report with its notification line
+   numbers, the `413` message, and the app loading with an imported chat
+   in the store); `delta-save.spec.ts`
    spawns a backend with `DIGEST_ORCHESTRATOR_MODEL` set and proves a UI
    save of an unrelated field leaves the env value in charge. Loopback,
    synthetic fixtures, real backend + built bundle in Chromium.

@@ -98,6 +98,29 @@ describe("GOWA paths and imported rows", () => {
     expect(calls).toEqual([]);
   });
 
+  test("a manual fetch of an imported file that IS stored acknowledges it, and calls nothing", async () => {
+    // 1x1 PNG, generated for the test (not a real photo).
+    const png = Uint8Array.from(
+      atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
+      (c) => c.charCodeAt(0),
+    );
+    const report = importChatExport(db, config, {
+      chatName: "Synthetic stored file",
+      text: "[1/11/24, 09.00.00] Synthetic Alice: image omitted",
+      media: [{ filename: "stored.png", bytes: png }],
+    });
+    expect(report.media.stored).toBe(1);
+    const stored = db
+      .query("SELECT id FROM messages WHERE chat_jid = ? AND media_type != ''")
+      .get(importChatJid("Synthetic stored file")) as { id: string };
+    const { client, calls } = recordingClient();
+    const one = await fetchOneMedia(db, config, client, stored.id);
+    // The file is on disk: said so, rather than refused as an import.
+    expect(one.state).toBe("downloaded");
+    expect(one.error).toBeNull();
+    expect(calls).toEqual([]);
+  });
+
   test("the sync asks GOWA for its own chats and never for an imported one", async () => {
     const { client, calls } = recordingClient();
     const result = await runSync(db, config, client, { media: "foreground" });

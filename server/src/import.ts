@@ -25,14 +25,18 @@
 //   - Nothing is guessed: lines the parser cannot place are parked in the
 //     import report (line number and reason only — no message text is
 //     stored), and media files that match no message are listed as
-//     unmatched, not attached to some other message.
+//     unmatched, not attached to some other message. A timestamped line
+//     with no sender is a notification: counted, listed by line number so
+//     it can be checked against the export, and never stored as text.
+//   - A failed run stores nothing — rows or files. The media files a run
+//     has written by the time it fails are removed again.
 //
 // Media matching: a file is matched to a placeholder by name when the
 // export wrote one, otherwise by order among the files of the same class
 // (an image placeholder only takes an image file; a video, a video…).
 // When the export does not say what kind of media a placeholder is (iOS
 // `<Media omitted>`), the class of the matched file decides the type.
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Database } from "bun:sqlite";
 import type { AppConfig } from "./config";
@@ -89,6 +93,9 @@ export interface ImportReport {
   imported: number;
   duplicates: number;
   system_lines: number;
+  /** The lines counted as notifications, so they can be checked against
+   *  the export. Their text is neither stored nor returned. */
+  system: { line: number }[];
   parked: { line: number; reason: string }[];
   media: {
     matched: number;
@@ -110,14 +117,31 @@ function maskedName(name: string | null | undefined): string | null {
 
 /** Deterministic, non-guessable chat key for imported chats: the export
  *  format has no JID, and inventing one would be a guess. Keyed on the
- *  chat name alone, so every month of one chat lands in one chat row. */
+ *  chat name alone, so every month of one chat lands in one chat row.
+ *
+ *  The name is normalised before it is hashed — case, surrounding space
+ *  and runs of whitespace inside it — because the operator types it by
+ *  hand each time: "My  Group" and "My Group" are one chat, not two.
+ *
+ *  No migration for the earlier key (PR #11 hashed the month and the name
+ *  together, so one chat had a key per month). The production store held 0
+ *  import runs and 0 imported rows when this scheme was deployed
+ *  (2026-12-06, read before the deploy), nothing deletes imported rows,
+ *  so no backup holds any either, and a sweep could not tell an old-scheme
+ *  row from a new one: a phone-named chat stores its name hashed. */
 export function importChatJid(chatName: string): string {
-  const key = chatName.trim().toLowerCase().normalize("NFC");
+  const key = chatName.trim().toLowerCase().replace(/\s+/g, " ").normalize("NFC");
   return `import:${sha256Hex(key).slice(0, 40)}`;
 }
 
-/** The size rules, for the route to apply BEFORE a part is copied into
- *  memory (the engine applies them again). Null when everything fits. */
+/** The size rules, for the route to apply on the parts' declared sizes
+ *  before the handler copies a part out of the parsed body
+ *  (`arrayBuffer()` / `text()`); the engine applies them again. They
+ *  cannot run ahead of the framework's multipart parse: a part's size
+ *  exists only after it, and the one thing a pre-parse hook could read —
+ *  the total `Content-Length` — is absent on a chunked upload. What bounds
+ *  memory before that point is Bun's own request limit (about 128 MB).
+ *  Null when everything fits. */
 export function uploadProblem(
   exportBytes: number,
   files: { filename: string; size: number }[],
@@ -251,6 +275,7 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
     imported: 0,
     duplicates: 0,
     system_lines: parsed.system.length,
+    system: parsed.system.map((s) => ({ line: s.line })),
     parked: [...parsed.unparsed, ...outside],
     media: { matched: 0, stored: 0, unmatched: [] },
     notes,
@@ -258,8 +283,11 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
   const tally = new Map<string, number>();
 
   const storeMedia = mediaStorageEnabled(db);
-
-  db.transaction(() => {
+  // Media files this run has created on disk. "A failed run stores
+  // nothing" includes them: they are written inside the transaction, and
+  // a rollback cannot reach the filesystem.
+  const created: string[] = [];
+  const run = db.transaction(() => {
     // `period` keeps the covered span so the run list can show it. The
     // upload's own file name is not stored: exports are often named after
     // the contact, which may be a phone number.
@@ -329,7 +357,7 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
         report.duplicates += 1;
         // A stored row that has no file yet can still gain one from this upload.
         if (media && file && storeMedia) {
-          const stored = storeMediaFile(db, config, chatJid, prior.id, file, media);
+          const stored = storeMediaFile(db, config, chatJid, prior.id, file, media, created);
           if (stored) report.media.stored += 1;
         }
         continue;
@@ -352,7 +380,7 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
         if (file) {
           report.media.matched += 1;
           if (storeMedia) {
-            const stored = storeMediaFile(db, config, chatJid, messageId, file, media);
+            const stored = storeMediaFile(db, config, chatJid, messageId, file, media, created);
             if (stored) report.media.stored += 1;
           }
         } else {
@@ -409,7 +437,13 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
       counts.earliest,
       chatJid,
     );
-  })();
+  });
+  try {
+    run();
+  } catch (error) {
+    for (const path of created) removeQuietly(path);
+    throw error;
+  }
 
   opsLog(db, "chat_imported", {
     chatJid,
@@ -430,7 +464,14 @@ export function importChatExport(db: Database, config: AppConfig, req: ImportReq
 /** Write one media file under the shared media root and record it on the
  *  media row — and on `messages.media_path`, which exports read to say
  *  whether a file is stored. Uses the same path builder and MIME sniffing
- *  as GOWA files. */
+ *  as GOWA files.
+ *
+ *  The file is written first: a full disk must fail the file, not leave
+ *  half a row behind. That is why every path this call CREATES goes into
+ *  `created` — the caller removes all of them if the run fails after this
+ *  point — and why a file created here is removed again if its rows then
+ *  cannot be written. A file that was already stored for the message (a
+ *  re-import) is overwritten in place and is not this run's to remove. */
 function storeMediaFile(
   db: Database,
   config: AppConfig,
@@ -438,12 +479,19 @@ function storeMediaFile(
   messageId: string,
   file: { filename: string; bytes: Uint8Array; cls: MediaClass | null },
   media: ParsedMedia,
+  created: string[],
 ): boolean {
+  let target: string | null = null;
+  let createdHere = false;
   try {
     const type = mediaTypeOf(media, file.cls);
-    const target = mediaPathFor(config, chatJid, messageId, file.filename, type);
+    target = mediaPathFor(config, chatJid, messageId, file.filename, type);
     const dir = dirname(target);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Decided, and reported to the caller, BEFORE the write: a write that
+    // fails half-way leaves a partial file, and that one is this run's too.
+    createdHere = !existsSync(target);
+    if (createdHere) created.push(target);
     writeFileSync(target, file.bytes, { mode: 0o600 });
     const mime = sniffMime(file.bytes) ?? "application/octet-stream";
     db.query(
@@ -460,12 +508,29 @@ function storeMediaFile(
     return true;
   } catch {
     // The message row stays; the media row is recorded as failed so the
-    // operator sees it in the report instead of a silent gap.
+    // operator sees it in the report instead of a silent gap — and the
+    // file just created does not stay on disk without a row for it.
+    if (createdHere && target !== null) removeQuietly(target);
+    // A file that was created here is gone, so the row must not point at
+    // it. One that was already stored for the message is still there, so
+    // its path is kept.
     db.query(
       `INSERT INTO media (message_id, mime, local_path, downloaded_at, fetch_state, error, bytes)
        VALUES (?, NULL, NULL, NULL, 'failed', 'could not write the uploaded file', 0)
-       ON CONFLICT(message_id) DO UPDATE SET fetch_state = 'failed', error = 'could not write the uploaded file'`,
-    ).run(messageId);
+       ON CONFLICT(message_id) DO UPDATE SET
+         local_path = CASE WHEN ? THEN NULL ELSE local_path END,
+         fetch_state = 'failed', error = 'could not write the uploaded file'`,
+    ).run(messageId, createdHere ? 1 : 0);
     return false;
+  }
+}
+
+/** Remove a media file a failed run wrote. It must not hide the error that
+ *  got us here: one that will not delete is reported and left. */
+function removeQuietly(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch (err) {
+    console.error("[import] a media file the failed run wrote could not be removed:", err instanceof Error ? err.message : String(err));
   }
 }

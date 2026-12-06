@@ -322,6 +322,9 @@ export type ApiImportReport = {
   imported: number;
   duplicates: number;
   system_lines: number;
+  /** The lines counted as notifications, to open the export at. What they
+   *  said is never part of a report. */
+  system: { line: number }[];
   /** Where a line was refused and why. Its text is never part of a report. */
   parked: { line: number; reason: string }[];
   media: { matched: number; stored: number; unmatched: { filename: string; bytes: number }[] };
