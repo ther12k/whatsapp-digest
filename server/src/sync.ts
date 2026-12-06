@@ -191,7 +191,13 @@ export async function runSync(
 
     // 3. Pull recent messages per chat, newest-to-oldest is GOWA's
     //    order; INSERT OR IGNORE dedupes by message id.
-    const chatRows = db.query("SELECT jid, name, is_group AS isGroup FROM chats ORDER BY jid").all() as {
+    //    Only chats that came from GOWA. The `chats` table also holds
+    //    imported chats (source = 'import', a derived key GOWA has never
+    //    seen): asking GOWA for those is a wasted request per chat per
+    //    sync, and a failure if GOWA rejects the key.
+    const chatRows = db
+      .query("SELECT jid, name, is_group AS isGroup FROM chats WHERE source = 'gowa' ORDER BY jid")
+      .all() as {
       jid: string;
       name: string | null;
       isGroup: number;

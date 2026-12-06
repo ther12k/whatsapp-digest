@@ -3,7 +3,7 @@
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
 unit), schema **v11**, **Elysia 2.0.0-rc.7** (release candidate, pinned
 exactly; npm `latest` is still the 1.4.32 stable line). Last verified
-**2026-12-05** (live `curl` + login):
+**2026-12-06** (live `curl` + login):
 
 - **No network-level access control.** NPM proxy host id 27 has
   `access_list_id = 0` (access list 1 `wac-basic-auth` exists but is
@@ -71,28 +71,45 @@ downloads the media files separately, and uploads both at
   reader, search and exports as any other chat. Imported chats carry
   `messages.source = 'import'` and a derived chat key (`import:<hash>`),
   because a `.txt` export carries no JID and inventing one would be a guess.
-- **Masking happens at import**, not at export: a bare-phone sender or
-  chat name is hashed before the row is written, so the raw number never
-  enters the database.
+- **An import is its own chat.** The key is derived from the chat name
+  alone, so every month an export covers lands in one chat row. Nothing is
+  merged with a chat the GOWA sync collects: an export of a chat that GOWA
+  also syncs becomes a second chat holding the same messages, and the
+  report says so when the names match. (PR #11 documented the opposite —
+  that an export of a synced chat adds 0 rows. Its test passed only
+  because it seeded the GOWA row under the importer's key.)
 - **Dedup is by content hash** (`timestamp + sender + body + attachment
-  marker`), not message id. The GOWA sync writes the same hash, so an
-  export of a chat that was already synced adds 0 rows and is reported as
-  a duplicate (`from_gowa` in the report). Re-importing the same export
-  also adds 0. Stored rows keep their original `source`.
-- Parsing handles Android (`[1/11/24, 09.00.12]`, `1/11/24, 09.00 -`),
-  and iOS (`[01/11/2024, 09:00:12]`, 12-hour with AM/PM) formats,
-  multi-line bodies, media placeholders, and system lines. **Anything
-  ambiguous is parked** in the import report with its line number — never
-  guessed. Ambiguous `d/m/yy` dates are read day-first and the report says
-  so; messages outside the chosen month are parked too.
+  marker`) inside the imported chat: re-importing the same export adds 0
+  rows, whatever self name is typed the second time.
+- **Masking happens at import**, not at export: a bare-phone sender or
+  chat name is hashed before the row is written. A line the parser refuses
+  is reported with its line number and reason only — its text is never
+  stored, not even in the import report tables.
+- **The GOWA paths leave imported rows alone.** The sync pulls only
+  `chats.source = 'gowa'` and the media fetch only
+  `messages.source = 'gowa'`. (PR #11 shipped without that: after the
+  first import every sync asked GOWA for each imported chat and retried
+  every imported `missing` file against it, on every run.)
+- Parsing handles Android (`[1/11/24, 09.00.12]`, `1/11/24, 09.00 -`) and
+  iOS (`[01/11/2024, 09:00:12]`, 12-hour with AM/PM) timestamps,
+  multi-line bodies, media placeholders, and lines the phone prefixes with
+  a direction mark. A timestamped line with no sender is a notification in
+  any language. **Anything ambiguous is parked** with its line number —
+  never guessed.
+- Date order (`d/m/y` vs `m/d/y`) is read from the file's own unambiguous
+  dates, else day-first, and the report says which applied. The form can
+  force either order. An optional month filter parks every other month.
 - Media files match placeholders by name when the export names one, else
-  by order. Extra files are listed as unmatched; a placeholder with no
-  uploaded file is recorded as `missing` media on the message row.
+  by order **among files of the same kind** — an image placeholder never
+  takes a video. An iOS marker that does not say its type takes the type of
+  the matched file. Extra files are listed as unmatched; a placeholder with
+  no uploaded file is recorded as `missing` until the chat is re-imported
+  with it.
 - **Status: synthetic verification only.** The parser and importer are
-  covered by 23 tests against synthetic fixtures (multi-line, media
-  matched/unmatched, re-import, second chat isolation, masking, parked
-  lines). They have **not** been run against a real phone export — that
-  needs Rizky's `.txt` plus media folder.
+  covered by 49 tests against synthetic fixtures (32 parser + engine, 12
+  API, 5 proving the GOWA paths never touch imported rows). They have
+  **not** been run against a real phone export — that needs Rizky's `.txt`
+  plus media folder.
 
 ## Digest generation
 
@@ -173,50 +190,66 @@ Both stored digests are **real model summaries**, not placeholders:
 
 ## GOWA hardening audit (read-only, 2026-12-06)
 
-Inspected before changing anything. **No changes were made** — this is the
-before-state, with what already holds and what should change.
+Inspected before changing anything. The audit itself changed nothing; the
+flags it recommended were applied later the same day (see below).
 
 Already in place:
 
 - **One session, one replica.** Container `gowa` (image
   `aldinokemal2104/go-whatsapp-web-multidevice:v9.12.0`, the latest
-  upstream release), unprivileged `podman` view hides it — it runs as root
-  under Podman. `RestartCount: 0`, started 2026-12-04, no restart loop.
+  upstream release at audit time); the unprivileged `podman` view hides it
+  — it runs as root under Podman. `RestartCount: 0`, no restart loop.
 - **Session persisted on disk:** bind mount `/home/opc/gowa/storages` →
-  `/app/storages` (mode 600). The session DB is `chatstorage.db`; a
-  container recreate keeps it, so no re-scan is needed on upgrade.
+  `/app/storages` (mode 600). **`whatsapp.db` (+ `-wal`/`-shm`) is the
+  session and encryption state**; `chatstorage.db` is chat history, and
+  `history-*.json` are history-sync dumps (message history — the JID is in
+  the file name). A container recreate keeps all of them, so no re-scan is
+  needed on upgrade. (An earlier version of this section named
+  `chatstorage.db` as the session file. It is not.)
 - **Loopback only:** `3001/tcp` bound to `127.0.0.1:3001`. NPM Basic Auth
   on `gowa.rizeva.my.id` is kept (separate from the app's removed auth).
 - **Zero sending from this app.** The backend calls only `GET /app/status`
   and `GET /chats` (plus chat messages and media downloads). No `/send`,
   no presence call, no read-receipt call anywhere in `server/src`.
-- **No ban-risk signals in 48 h of logs:** 0× HTTP 463, 0× 429, 0×
-  "logged out"/`LoggedOut`, 0 conflict/stream-replaced events. (Three
-  literal "463" hits are digits inside media paths, not statuses.)
+- **No ban-risk signals in the 48 h of log the audit read:** 0× HTTP 463,
+  0× 429, 0 "logged out"/`LoggedOut`, 0 conflict/stream-replaced events.
+  (Three literal "463" hits are digits inside media paths, not statuses.)
+  The audit's notes also record 14 recovered panics in that log — mostly
+  re-upload timeouts that the app's own expired-media fetches trigger, four
+  `phone: cannot be blank` from development probing, and one rejected
+  "already logged in" request it could not attribute. None is a session
+  event, and the log itself is gone (see below), so that count cannot be
+  rechecked.
 
-What should change (needs Rizky's go-ahead — a container recreate):
+Flags (checked against the upstream README at `v9.12.0`):
 
-- `--auto-download-media` **defaults to true** and the container passes no
-  flags, so every incoming media message is downloaded to GOWA's own
-  storage: server-visible activity this app does not need, because the app
-  fetches the files it wants through `/message/:id/download`.
-- `--presence-pulse-enabled` **defaults to true**, 24 h interval, and
-  `--presence-on-connect` defaults to `unavailable`. Neither is used by
-  this app.
-- `--auto-mark-read` is **off** (default false) — already correct.
-- `--auto-reject-call` defaults to false — leave as is.
-- Turning auto-download off only stops GOWA's own copy; the app's media
-  sync keeps working (it downloads on demand). Existing files under
-  `storages/statics` stay on disk either way.
+- `--auto-download-media` defaults to **true**: every incoming media
+  message is downloaded to GOWA's own storage, which this app does not
+  need — it fetches the files it wants through `/message/:id/download`.
+- `--presence-pulse-enabled` defaults to **true** (every 24 h, for 5 min):
+  the linked number briefly shows as `available` once a day. Unused here.
+- `--presence-on-connect` defaults to `unavailable` (register the push
+  name without going online); `--auto-mark-read` and `--auto-reject-call`
+  default to false. All already right.
 
-Suggested flags for the one recreate that applies this:
-`rest --auto-download-media=false --presence-pulse-enabled=false
---presence-on-connect=unavailable`. One restart, no re-pair, no session
-move.
+Applied since the audit (verified live 2026-12-06):
+
+- The container was recreated at **2026-12-05 23:36 UTC** and now runs
+  `rest --auto-download-media=false --presence-pulse-enabled=false`. The
+  change was made outside the session that wrote the audit.
+- The session survived the recreate: health reports GOWA connected,
+  `RestartCount: 0`, no re-pair. Files already under `storages/` stay.
+- Upstream `docs/media-storage.md`: with auto-download off, explicit REST
+  media downloads "do not stop", so the app's on-demand fetch should keep
+  working. **Not yet exercised on the live pair** — nothing was pending
+  (6 stored, 2 expired) at verification. The next incoming media message is
+  the first real test.
+- Container logs are not durable: `podman logs` dies with the container
+  and journald kept about three hours. Capture counts before a recreate.
 
 ## Test layers
 
-1. `cd server && bun test` — 124 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 150 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
 2. `npx playwright test --config playwright.config.ts` — 13 pass across
    three specs, and each test also passes in isolation (`-g <name>`):

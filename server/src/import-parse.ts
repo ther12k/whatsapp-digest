@@ -2,9 +2,9 @@
 //
 // The export is the phone's "Export chat → Without media" file. WhatsApp
 // has used more than one line format over the years, and Android and iOS
-// differ. Every supported form is listed below; anything that does not
-// match is PARKED in `unparsed` with its line number and text, never
-// guessed at.
+// differ. Every supported form is listed below; a line that starts like a
+// timestamped message but does not parse is PARKED in `unparsed` with its
+// line number, never guessed at.
 //
 //   Android, bracketed, dotted time (most common today):
 //     [1/11/24, 09.00.12] Alice: body
@@ -13,23 +13,31 @@
 //   iOS, bracketed, colon time (24h or 12h):
 //     [01/11/2024, 09:00:12] Alice: body
 //     [11/01/2024, 9:00:12 AM] Alice: body
-//   System lines have no "sender: " and are reported separately.
+//   iOS media: ‎<Media omitted>  /  ‎<attached: 00000001-PHOTO-2024-11-01-WA0001.jpg>
+//   Android media: ‎image omitted, ‎video omitted, report.pdf • 2 pages omitted
 //
 // A line that does not start with a timestamp CONTINUES the previous
 // message (multi-line messages). With no previous message it is parked.
 //
-// AMBIGUITY RULE: `d/m/yy` cannot say whether it is day- or month-first,
-// and a 12-hour clock without AM/PM cannot say which half of the day it
-// is. A three-part field (>12) or an AM/PM marker resolves it; otherwise
-// the date is read day-first (what WhatsApp's Android export writes in
-// most locales), a 12-hour value below 13 is read as 24-hour, and the
-// parse result carries a note saying so. The import form takes the month
-// from the operator, so a wrong guess shows up as an import report the
-// operator can refuse before anything is stored.
+// SENDER RULE: every message in an export is written "sender: body". A
+// timestamped line WITHOUT that prefix is a notification (call, group
+// change, deleted message, …) in whatever language the phone uses, so it
+// is counted as a system line and never stored as a message.
+//
+// DATE ORDER: `d/m/yy` cannot say whether it is day- or month-first. A
+// date with one field above 12 settles itself. For the rest the order is
+// the one the operator chose, else the one the file's own unambiguous
+// dates indicate, else day-first — and the result says which applied.
+// A 12-hour value without AM/PM is read as 24-hour (a phone on a 12-hour
+// clock always prints AM/PM).
 import { isValidPeriod } from "./digest";
 
+export type DateOrder = "auto" | "dmy" | "mdy";
+
 export interface ParsedMedia {
-  /** Marker as written: image / video / audio / document / sticker / gif. */
+  /** Marker as written: image / video / audio / document / sticker / gif /
+   *  ptt. `media` when iOS wrote `<Media omitted>` (type unknown) and
+   *  `attached` when an iOS attachment's name does not say what it is. */
   kind: string;
   /** `IMG-20261101-WA0001.jpg`, `document.pdf` … when the export names it. */
   filename: string | null;
@@ -48,14 +56,15 @@ export interface ParsedMessage {
   content: string;
   /** Media marker, when the export had one. */
   media: ParsedMedia | null;
+  /** 1-based line number of the message's first line in the uploaded file. */
+  line: number;
 }
 
+/** A line the parser refused to place. The text is NOT carried: the
+ *  operator has the export and the line number. */
 export interface ParkedLine {
-  /** 1-based line number in the uploaded file. */
   line: number;
   reason: string;
-  /** Bounded copy of the line (never stored as a message). */
-  text: string;
 }
 
 export interface SystemLine {
@@ -72,6 +81,11 @@ export interface ParseResult {
   notes: string[];
 }
 
+export interface ParseOptions {
+  /** `auto` (default): let the file's unambiguous dates decide. */
+  dateOrder?: DateOrder;
+}
+
 interface Stamp {
   year: number;
   month: number;
@@ -81,13 +95,27 @@ interface Stamp {
   second: number;
 }
 
-const BRACKET = /^\[([^\]]{6,32})\]\s?(.*)$/;
-const DASH = /^(\d{1,2}[/.]\d{1,2}[/.]\d{2,4}),?\s+(\d{1,2}[.:]\d{2}(?:[.:]\d{2})?(?:\s*[AaPp][Mm])?)\s+-\s+(.*)$/;
+type ResolvedOrder = "dmy" | "mdy";
 
-/** Parse the date/time part ("1/11/24, 09.00.12" / "11/01/2024, 9:00 AM"). */
-function parseStamp(raw: string, notes: string[]): Stamp | null {
+const BRACKET = /^\[([^\]]{6,40})\]\s?(.*)$/;
+const DASH = /^(\d{1,2}[/.]\d{1,2}[/.]\d{2,4}),?\s+(\d{1,2}[.:]\d{2}(?:[.:]\d{2})?(?:\s*[AaPp][Mm])?)\s+-\s+(.*)$/;
+const DATE_FIELDS = /^(\d{1,2})[/.](\d{1,2})[/.]\d{2,4}\b/;
+
+/** The line shape of a timestamped message. Used only to park a line whose
+ *  stamp failed to parse. Deliberately narrow: a normal continuation line
+ *  may start with "[" (a checklist) or with a date ("12/11/24 is the
+ *  deadline") and must stay part of its message. */
+const STAMPED_BRACKET = /^\[\s*(?:\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{4}-\d{1,2}-\d{1,2})\b[^\]]{0,40}\]/;
+const STAMPED_DASH = /^\d{1,2}[/.]\d{1,2}[/.]\d{2,4},?\s+\d{1,2}[.:]\d{2}/;
+
+/** Date/time part ("1/11/24, 09.00.12" / "11/01/2024, 9:00 AM"). */
+const STAMP = /^(\d{1,2})[/.](\d{1,2})[/.](\d{2,4}),?\s+(\d{1,2})[.:](\d{2})(?:[.:](\d{2}))?(?:\s*([AaPp][Mm]))?$/;
+
+/** Parse the date/time part. `state.ambiguous` records that the order
+ *  decided a date neither field settled. */
+function parseStamp(raw: string, order: ResolvedOrder, state: { ambiguous: boolean }): Stamp | null {
   const cleaned = raw.replace(/[\u202f\u00a0]/g, " ").trim();
-  const m = /^(\d{1,2})[/.](\d{1,2})[/.](\d{2,4}),?\s+(\d{1,2})[.:](\d{2})(?:[.:](\d{2}))?(?:\s*([AaPp][Mm]))?$/.exec(cleaned);
+  const m = STAMP.exec(cleaned);
   if (!m) return null;
   const first = Number(m[1]);
   const second = Number(m[2]);
@@ -97,30 +125,25 @@ function parseStamp(raw: string, notes: string[]): Stamp | null {
   const sec = m[6] ? Number(m[6]) : 0;
   const ampm = m[7];
 
-  // Day-first when the first field cannot be a month, or when neither
-  // field settles it (the documented default).
   let month: number;
   let day: number;
   if (first > 12) {
+    // Only a day can be above 12: the date settles itself.
     day = first;
     month = second;
   } else if (second > 12) {
     month = first;
     day = second;
   } else {
-    // Neither field settles it: day-first is the documented default, so
-    // 1/11 means 1 November — and the report says the choice was made.
-    day = first;
-    month = second;
-    notes.push("ambiguous d/m/yy date read day-first");
+    day = order === "dmy" ? first : second;
+    month = order === "dmy" ? second : first;
+    state.ambiguous = true;
   }
 
   if (ampm) {
     const isPm = ampm.toLowerCase() === "pm";
     if (hour === 12) hour = isPm ? 12 : 0;
     else if (isPm) hour += 12;
-  } else if (hour <= 12) {
-    notes.push("12-hour time without AM/PM read as 24-hour");
   }
 
   if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || sec > 59) return null;
@@ -134,11 +157,84 @@ function iso(stamp: Stamp): string {
   return `${stamp.year}-${pad(stamp.month)}-${pad(stamp.day)}T${pad(stamp.hour)}:${pad(stamp.minute)}:${pad(stamp.second)}+07:00`;
 }
 
-const MEDIA_MARKER = /^(image|video|audio|document|sticker|gif)\s+omitted\b\s*(.*)$/i;
-const DOCUMENT_NAMED = /^([^\s•]+\.\w{2,5})\s*(?:•\s*(.*))?$/;
-const ANGLE_ATTACHED = /^<([^>]{1,200})>\s*(.*)$/;
+/** iOS prefixes some lines (media above all) with a left-to-right mark,
+ *  and writes it inside media markers too. It is formatting, not text. */
+const DIRECTION_MARKS = /^[\u200e\u200f\ufeff]+|[\u200e\u200f\ufeff]+$/g;
+function stripMarks(line: string): string {
+  return line.replace(DIRECTION_MARKS, "");
+}
 
-/** `image omitted` / `document.pdf • 2 pages omitted` … or null. */
+const MEDIA_MARKER = /^(image|video|audio|document|sticker|gif)\s+omitted\b\s*(.*)$/i;
+const IOS_MEDIA_OMITTED = /^<media omitted>$/i;
+const IOS_ATTACHED = /^<\s*attached:\s*([^>]{1,200})>\s*(.*)$/i;
+const DOCUMENT_NAMED = /^([^\s•<>\u200e\u200f]+\.[a-z0-9]{2,5})\s*(?:[•-]\s*)?(.*)$/i;
+/** What an export writes after a document's name. Without one of these a
+ *  bare "Schedule.xlsx" is a text message that looks like a file. */
+const ATTACHMENT_PHRASE = /^(?:\(file attached\)|file attached|\d+ pages? omitted|\(\d+ pages?(?: omitted)?\))$/i;
+
+/** The file classes media matching works in. */
+export type MediaClass = "image" | "video" | "audio" | "document";
+
+const EXTENSION_CLASS: Record<MediaClass, readonly string[]> = {
+  image: ["jpg", "jpeg", "jfif", "png", "gif", "webp", "heic", "heif", "bmp", "avif", "tif", "tiff"],
+  video: ["mp4", "mov", "3gp", "webm", "mkv", "m4v", "avi"],
+  audio: ["mp3", "m4a", "aac", "ogg", "opus", "wav", "amr", "flac"],
+  document: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "zip", "rar", "7z", "apk", "epub", "vcf"],
+};
+const MIME_CLASS: [RegExp, MediaClass][] = [
+  [/^image\//, "image"],
+  [/^video\//, "video"],
+  [/^audio\//, "audio"],
+];
+
+export function extensionOf(filename: string): string {
+  const m = /\.([a-z0-9]{1,6})$/i.exec(filename);
+  return m ? m[1]!.toLowerCase() : "";
+}
+
+export function classOfExtension(filename: string): MediaClass | null {
+  const ext = extensionOf(filename);
+  for (const cls of Object.keys(EXTENSION_CLASS) as MediaClass[]) {
+    if (EXTENSION_CLASS[cls].includes(ext)) return cls;
+  }
+  return null;
+}
+
+/** `application/pdf` and `application/zip` are documents; other unknown
+ *  types are not classified rather than guessed. */
+export function classOfMime(mime: string | null): MediaClass | null {
+  if (!mime) return null;
+  for (const [re, cls] of MIME_CLASS) if (re.test(mime)) return cls;
+  if (mime === "application/pdf" || mime === "application/zip") return "document";
+  return null;
+}
+
+/** The class a placeholder's file must be in, or null when the export
+ *  does not say (iOS `<Media omitted>`, an unnamed iOS attachment). */
+export function classOfMedia(kind: string): MediaClass | null {
+  const k = kind.toLowerCase();
+  if (k === "image" || k === "sticker") return "image";
+  if (k === "video" || k === "gif") return "video";
+  if (k === "audio" || k === "ptt") return "audio";
+  if (k === "document") return "document";
+  return null;
+}
+
+/** iOS attachment names carry the type as a token. */
+const IOS_KIND_TOKEN = /(?:^|[-_ ])(PHOTO|IMG|IMAGE|VIDEO|AUDIO|PTT|VOICE|STICKER|DOCUMENT|DOC)(?:[-_ .]|$)/i;
+
+function iosKindOf(filename: string): string {
+  const token = IOS_KIND_TOKEN.exec(filename)?.[1]?.toLowerCase();
+  if (token === "photo" || token === "img" || token === "image") return "image";
+  if (token === "video") return "video";
+  if (token === "audio") return "audio";
+  if (token === "ptt" || token === "voice") return "ptt";
+  if (token === "sticker") return "sticker";
+  if (token === "document" || token === "doc") return "document";
+  return "attached";
+}
+
+/** The media marker a body starts with, or null for plain text. */
 function mediaFrom(body: string): ParsedMedia | null {
   const trimmed = body.trim().replace(/^[\u200e\u200f\ufeff]+/, "");
   const marker = MEDIA_MARKER.exec(trimmed);
@@ -154,23 +250,18 @@ function mediaFrom(body: string): ParsedMedia | null {
     }
     return { kind: marker[1]!.toLowerCase(), filename, suffix };
   }
+  if (IOS_MEDIA_OMITTED.test(trimmed)) return { kind: "media", filename: null, suffix: null };
+  const attached = IOS_ATTACHED.exec(trimmed);
+  if (attached) {
+    const filename = attached[1]!.trim();
+    return { kind: iosKindOf(filename), filename, suffix: attached[2]?.trim() || null };
+  }
   const doc = DOCUMENT_NAMED.exec(trimmed);
-  if (doc) return { kind: "document", filename: doc[1]!.trim(), suffix: doc[2]?.trim() || null };
-  const angle = ANGLE_ATTACHED.exec(trimmed);
-  if (angle) return { kind: "attached", filename: angle[1]!.trim(), suffix: angle[2]?.trim() || null };
+  if (doc && doc[2] && ATTACHMENT_PHRASE.test(doc[2].trim())) {
+    return { kind: "document", filename: doc[1]!.trim(), suffix: null };
+  }
   return null;
 }
-
-/** System/notification lines that are not messages. */
-const SYSTEM_PATTERNS = [
-  /^messages and calls are end-to-end encrypted/i,
-  /^messages to this chat and calls are now/i,
-  /^you (joined|created|changed|left|added|were added|removed|deleted)/i,
-  /^.{1,120} (added|removed|joined|left|changed the (group|subject|icon))/i,
-  /^this message was deleted/i,
-  /^missed (voice|video) call$/i,
-  /^(joined|left) using an invite link/i,
-];
 
 /** The fixed preamble at the top of every export. It carries no
  *  timestamp, so it cannot be a `system` row; recognising it as the known
@@ -185,10 +276,59 @@ interface Pending {
   chunks: string[];
 }
 
+/** The two date fields of a line that carries a full timestamp, or null
+ *  when the line is not shaped like a timestamped message. */
+function stampDateFields(line: string): [number, number] | null {
+  const bracketed = BRACKET.exec(line);
+  const dashed = bracketed ? null : DASH.exec(line);
+  const raw = bracketed ? bracketed[1] : dashed ? `${dashed[1]}, ${dashed[2]}` : null;
+  if (raw === null) return null;
+  const m = DATE_FIELDS.exec(raw.trim());
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/** Which order the ambiguous dates are read in, and what to tell the
+ *  operator about it. */
+function resolveDateOrder(lines: string[], requested: DateOrder): { order: ResolvedOrder; note: string | null } {
+  let dmyOnly = 0;
+  let mdyOnly = 0;
+  for (const line of lines) {
+    const fields = stampDateFields(line);
+    if (!fields) continue;
+    const [first, second] = fields;
+    if (first > 12 && second <= 12) dmyOnly += 1;
+    else if (second > 12 && first <= 12) mdyOnly += 1;
+  }
+  if (requested !== "auto") {
+    const contradicting = requested === "dmy" ? mdyOnly : dmyOnly;
+    return {
+      order: requested,
+      note:
+        contradicting > 0
+          ? `${contradicting} timestamp(s) in the file can only be ${requested === "dmy" ? "month" : "day"}-first; those were read that way`
+          : null,
+    };
+  }
+  if (mdyOnly > dmyOnly) {
+    return { order: "mdy", note: `dates read month-first: ${mdyOnly} timestamp(s) in the file can only be month-first` };
+  }
+  if (dmyOnly > 0) {
+    return mdyOnly > 0
+      ? { order: "dmy", note: `the file mixes date orders (${dmyOnly} day-only, ${mdyOnly} month-only); ambiguous dates were read day-first` }
+      : { order: "dmy", note: `dates read day-first: ${dmyOnly} timestamp(s) in the file can only be day-first` };
+  }
+  // Nothing in the file settles it: day-first is the documented default,
+  // and the caller's note says so only if an ambiguous date is met.
+  return { order: "dmy", note: null };
+}
+
 /** Parse one export file. Lines that do not fit are parked, never guessed. */
-export function parseExport(text: string): ParseResult {
+export function parseExport(text: string, opts: ParseOptions = {}): ParseResult {
   const out: ParseResult = { messages: [], system: [], unparsed: [], notes: [] };
-  const lines = text.replace(/^\ufeff/, "").replace(/\r\n?/g, "\n").split("\n");
+  const lines = text.replace(/\r\n?/g, "\n").split("\n").map(stripMarks);
+  const resolved = resolveDateOrder(lines, opts.dateOrder ?? "auto");
+  const state = { ambiguous: false };
+  if (resolved.note) out.notes.push(resolved.note);
   let pending: Pending | null = null;
 
   const flush = () => {
@@ -200,7 +340,7 @@ export function parseExport(text: string): ParseResult {
     const fromMe = pending.fromMe;
     pending = null;
     if (body === "") {
-      out.unparsed.push({ line, reason: "message body was empty after parsing", text: "" });
+      out.unparsed.push({ line, reason: "message body was empty after parsing" });
       return;
     }
     const media = mediaFrom(body);
@@ -210,6 +350,7 @@ export function parseExport(text: string): ParseResult {
       fromMe,
       content: media ? "" : body,
       media,
+      line,
     });
   };
 
@@ -225,46 +366,38 @@ export function parseExport(text: string): ParseResult {
     let rest = "";
     const bracketed = BRACKET.exec(raw);
     if (bracketed) {
-      stamp = parseStamp(bracketed[1]!, out.notes);
+      stamp = parseStamp(bracketed[1]!, resolved.order, state);
       rest = bracketed[2] ?? "";
     }
     if (!stamp) {
       const dashed = DASH.exec(raw);
       if (dashed) {
-        stamp = parseStamp(`${dashed[1]}, ${dashed[2]}`, out.notes);
+        stamp = parseStamp(`${dashed[1]}, ${dashed[2]}`, resolved.order, state);
         rest = dashed[3] ?? "";
       }
     }
 
     if (!stamp) {
-      // A line that LOOKS like a timestamped line but whose date/time is
-      // invalid must be parked. Treating it as a continuation would fold a
-      // malformed line into the previous message — guessing at content.
-      const looksStamped = raw.startsWith("[") || /^\d{1,2}[/.]\d{1,2}[/.]\d{2,4},?\s/.test(raw);
-      if (looksStamped) {
-        out.unparsed.push({
-          line: lineNo,
-          reason: "line starts like a timestamped message but the date/time is not valid",
-          text: raw.slice(0, 300),
-        });
+      if (STAMPED_BRACKET.test(raw) || STAMPED_DASH.test(raw)) {
+        // Shaped like a timestamped message, but the date/time is not
+        // valid. Folding it into the previous message would guess.
+        out.unparsed.push({ line: lineNo, reason: "line starts like a timestamped message but its date/time is not valid" });
         continue;
       }
       if (pending) {
         pending.chunks.push(raw);
       } else if (KNOWN_PREAMBLE.test(raw.trim())) {
-        // The export's fixed header; noted, never stored as a message.
         out.notes.push("export preamble skipped (encryption notice)");
       } else {
         out.unparsed.push({
           line: lineNo,
           reason: "line does not start with a timestamp and has no message to continue",
-          text: raw.slice(0, 300),
         });
       }
       continue;
     }
     if (stamp.year < 2000 || stamp.year > 2100) {
-      out.unparsed.push({ line: lineNo, reason: "timestamp year out of range", text: raw.slice(0, 300) });
+      out.unparsed.push({ line: lineNo, reason: "timestamp year out of range" });
       continue;
     }
 
@@ -273,29 +406,37 @@ export function parseExport(text: string): ParseResult {
     const sep = rest.indexOf(": ");
     let senderName: string | null = null;
     let body = rest;
+    let hasSender = false;
     if (sep > 0 && sep <= 64) {
       const candidate = rest.slice(0, sep).trim();
       if (candidate.length > 0 && !/^https?$/i.test(candidate)) {
         senderName = candidate;
         body = rest.slice(sep + 2);
+        hasSender = true;
       }
+    } else if (sep === -1 && /^[^:]{1,64}:$/.test(rest)) {
+      // "Name:" alone: the body starts on the next line.
+      senderName = rest.slice(0, -1).trim();
+      body = "";
+      hasSender = true;
     }
-    const fromMe = senderName !== null && /^(you|anda|kamu)$/i.test(senderName);
-    if (isSystemLine(body, senderName !== null)) {
+    if (!hasSender && sep === -1) {
+      // No "sender: " anywhere: a notification line, in any language.
       out.system.push({ line: lineNo, timestamp: iso(stamp), text: body.slice(0, 300) });
       continue;
     }
+    const fromMe = hasSender && /^(you|anda|kamu)$/i.test(senderName!);
     pending = { stamp, senderName: fromMe ? null : senderName, fromMe, line: lineNo, chunks: [body] };
   }
   flush();
+  // Only when nobody chose: an explicit order needs no warning that the
+  // file could not confirm it.
+  if (state.ambiguous && resolved.note === null && (opts.dateOrder ?? "auto") === "auto") {
+    out.notes.push("dates read day-first: no date in the file settles the order (choose Month first if the phone writes m/d/y)");
+  }
   // One note per kind is enough for the report.
   out.notes = [...new Set(out.notes)];
   return out;
-}
-
-function isSystemLine(body: string, hasSender: boolean): boolean {
-  if (hasSender) return false;
-  return SYSTEM_PATTERNS.some((re) => re.test(body));
 }
 
 /** Month periods (`YYYY-MM`) that appear in a parse result. */

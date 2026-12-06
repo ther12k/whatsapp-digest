@@ -151,7 +151,6 @@ test("the chat import panel takes an export and shows the countable report", asy
   await expect(page.getByRole("heading", { name: /chat import/i }).first()).toBeVisible();
   // Fill the form the way an operator does.
   await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic browser import");
-  await page.locator('input[placeholder="2026-11"]').fill("2024-11");
   const exportText = [
     "[1/11/24, 09.00.12] Synthetic Alice: fixtureterm: browser import line",
     "[1/11/24, 09.01.00] Synthetic Bob: image omitted",

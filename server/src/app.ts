@@ -75,7 +75,7 @@ import {
   sectionsFor,
   startDigestRun,
 } from "./digest";
-import { importChatExport } from "./import";
+import { importChatExport, uploadProblem } from "./import";
 import { generationConfig, probeModels } from "./llm";
 import { GowaClient } from "./gowa";
 import {
@@ -157,7 +157,14 @@ function decodeCursor(cursor: string): { timestamp: string; id: string } | null 
   }
 }
 
-/** Inclusion state for the UI vocabulary (§4.6): Included / Stored only. */
+/** Inclusion state for the UI vocabulary (§4.6): Included / Stored
+ *  only — or `imported` for a chat that came from a phone export, which
+ *  the GOWA sync does not pull at all. */
+function chatInclusion(db: Database, source: unknown, isGroup: unknown, jid: unknown): string {
+  if (String(source ?? "gowa") === "import") return "imported";
+  return inclusionFor(db, { jid: String(jid), is_group: Number(isGroup) });
+}
+
 function inclusionFor(db: Database, chat: { jid: string; is_group: number }): string {
   const excluded = db
     .query(
@@ -373,7 +380,7 @@ export function createApp(config: AppConfig, db: Database) {
             const rows = db
               .query(
                 `SELECT c.jid, c.name, c.is_group, c.last_message_time, c.earliest_message_time,
-                        c.backfill_done, s.status AS sync_status, s.updated_at AS sync_updated_at,
+                        c.backfill_done, c.source, s.status AS sync_status, s.updated_at AS sync_updated_at,
                         (SELECT COUNT(*) FROM messages m WHERE m.chat_jid = c.jid) AS message_count
                  FROM chats c LEFT JOIN sync_state s ON s.chat_jid = c.jid
                  ORDER BY c.is_group DESC, c.last_message_time DESC`,
@@ -384,13 +391,14 @@ export function createApp(config: AppConfig, db: Database) {
                 jid: r.jid,
                 name: r.name,
                 is_group: r.is_group === 1,
+                source: String(r.source ?? "gowa"),
                 message_count: r.message_count,
                 last_message_time: r.last_message_time,
                 earliest_message_time: r.earliest_message_time,
                 backfill_done: r.backfill_done === 1,
                 sync_status: r.sync_status,
                 sync_updated_at: r.sync_updated_at,
-                inclusion: inclusionFor(db, { jid: String(r.jid), is_group: Number(r.is_group) }),
+                inclusion: chatInclusion(db, r.source, r.is_group, r.jid),
               })),
             };
           })
@@ -416,11 +424,12 @@ export function createApp(config: AppConfig, db: Database) {
               jid: chat.jid,
               name: chat.name,
               is_group: chat.is_group === 1,
+              source: String(chat.source ?? "gowa"),
               message_count: Object.values(months).reduce((a, b) => a + b, 0),
               last_message_time: chat.last_message_time,
               earliest_message_time: chat.earliest_message_time,
               backfill_done: chat.backfill_done === 1,
-              inclusion: inclusionFor(db, { jid: String(chat.jid), is_group: Number(chat.is_group) }),
+              inclusion: chatInclusion(db, chat.source, chat.is_group, chat.jid),
               participants,
               sync_state: sync,
               months: Object.entries(months)
@@ -884,9 +893,13 @@ export function createApp(config: AppConfig, db: Database) {
               return Response.json(
                 {
                   error: "media_fetch_skipped",
-                  message: voiceNote
-                    ? "Voice notes are listed only in v1 — no file is fetched and nothing is transcribed."
-                    : "Media storage is off (Settings → Privacy → Store media bodies). Turn it on to fetch files.",
+                  // A reason from the fetch itself (an imported file, see
+                  // media.ts) is more precise than the general cases here.
+                  message:
+                    result.error ??
+                    (voiceNote
+                      ? "Voice notes are listed only in v1 — no file is fetched and nothing is transcribed."
+                      : "Media storage is off (Settings → Privacy → Store media bodies). Turn it on to fetch files."),
                   state: result.state,
                 },
                 { status: 409 },
@@ -921,18 +934,33 @@ export function createApp(config: AppConfig, db: Database) {
               );
             }
             const chatName = String(first("chat_name") ?? "");
-            const period = String(first("period") ?? "");
+            const period = String(first("period") ?? "").trim();
             const selfName = String(first("self_name") ?? "");
+            const dateOrderRaw = String(first("date_order") ?? "auto");
+            if (dateOrderRaw !== "auto" && dateOrderRaw !== "dmy" && dateOrderRaw !== "mdy") {
+              return Response.json(
+                { error: "bad_upload", message: "`date_order` must be auto, dmy or mdy." },
+                { status: 400 },
+              );
+            }
+            const mediaEntries = all("media").filter((entry): entry is File => entry instanceof File);
+            // The size rules first, on the parts' declared sizes: an
+            // oversized upload is refused before its bytes are copied.
+            const problem = uploadProblem(
+              file.size,
+              mediaEntries.map((entry) => ({ filename: entry.name, size: entry.size })),
+            );
+            if (problem) return Response.json({ error: "import_refused", message: problem }, { status: 400 });
+
             const mediaFiles: { filename: string; bytes: Uint8Array }[] = [];
-            for (const entry of all("media")) {
-              if (entry instanceof File) {
-                mediaFiles.push({ filename: entry.name, bytes: new Uint8Array(await entry.arrayBuffer()) });
-              }
+            for (const entry of mediaEntries) {
+              mediaFiles.push({ filename: entry.name, bytes: new Uint8Array(await entry.arrayBuffer()) });
             }
             try {
               const report = importChatExport(db, config, {
                 chatName,
-                period,
+                period: period === "" ? undefined : period,
+                dateOrder: dateOrderRaw,
                 text: await file.text(),
                 media: mediaFiles,
                 selfName,
@@ -945,25 +973,32 @@ export function createApp(config: AppConfig, db: Database) {
           })
 
           .get("/api/import/runs", () => {
-            // The report list: counts only, no message bodies. Parked lines
-            // and unmatched media travel with their run.
+            // The report list: counts, reasons and line numbers — no
+            // message text. Parked lines and unmatched media travel with
+            // their run, and only for the runs listed.
             const runs = db
               .query(
-                `SELECT id, period, status, parsed_messages, imported, duplicates, system_lines,
-                        parked_lines, media_matched, media_unmatched, notes, created_at, finished_at
-                 FROM import_runs ORDER BY created_at DESC LIMIT 20`,
+                `SELECT r.id, r.period, r.status, r.parsed_messages, r.imported, r.duplicates, r.system_lines,
+                        r.parked_lines, r.media_matched, r.media_unmatched, r.notes, r.created_at, r.finished_at,
+                        c.name AS chat_name
+                 FROM import_runs r LEFT JOIN chats c ON c.jid = r.chat_jid
+                 ORDER BY r.rowid DESC LIMIT 20`,
               )
               .all() as Record<string, unknown>[];
-            const items = db
-              .query("SELECT run_id, kind, line, detail FROM import_run_items ORDER BY kind, line")
-              .all() as { run_id: string; kind: string; line: number | null; detail: string }[];
+            const items = runs.length
+              ? (db
+                  .query(
+                    `SELECT run_id, kind, line, detail FROM import_run_items
+                     WHERE run_id IN (${runs.map(() => "?").join(",")}) ORDER BY kind, line`,
+                  )
+                  .all(...runs.map((r) => String(r.id))) as { run_id: string; kind: string; line: number | null; detail: string }[])
+              : [];
             const byRun = new Map<string, typeof items>();
             for (const it of items) {
               if (!byRun.has(it.run_id)) byRun.set(it.run_id, []);
               byRun.get(it.run_id)!.push(it);
             }
-            // Run ids are chat hashes + period already; expose neither a JID
-            // nor a phone number.
+            // A chat name is stored already masked; no JID is exposed.
             return { runs: runs.map((r) => ({ ...r, items: byRun.get(String(r.id)) ?? [] })) };
           })
 
