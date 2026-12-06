@@ -124,6 +124,15 @@ downloads the media files separately, and uploads both at
   pre-parse hook to read. What bounds memory before that point is Bun's own
   request limit (about 128 MB), which Bun enforces before the app is called
   whenever the request states its size.
+- **An upload without a session is refused before its body is read.** Elysia
+  parses a request body ahead of `beforeHandle`, where the session guard
+  lives, so an unauthenticated upload used to be read in full before it got
+  its 401 — measured on 2026-12-06: 129 MB pulled from a client that never
+  stopped sending, then Bun's bare `413`. An `onRequest` hook, the only one
+  ahead of the parse, now refuses it first, through the same session lookup
+  the guard uses (measured: 0–2 MB, under 25 ms). The guard still runs
+  after it. This covers the import upload only: every other authed POST
+  still has its — small — body parsed before the guard answers.
 - Parsing handles Android (`[1/11/24, 09.00.12]`, `1/11/24, 09.00 -`) and
   iOS (`[01/11/2024, 09:00:12]`, 12-hour with AM/PM) timestamps,
   multi-line bodies, media placeholders, and lines the phone prefixes with
@@ -143,8 +152,8 @@ downloads the media files separately, and uploads both at
   no uploaded file is recorded as `missing` until the chat is re-imported
   with it.
 - **Status: synthetic verification only.** The parser and importer are
-  covered by 58 backend tests against synthetic fixtures (38 parser +
-  engine, 14 API, 6 proving the GOWA paths never touch imported rows) and
+  covered by 60 backend tests against synthetic fixtures (38 parser +
+  engine, 16 API, 6 proving the GOWA paths never touch imported rows) and
   3 browser tests (the report and its notification line numbers, the
   `413` message, and the app loading with an imported chat in the store).
   They have **not** been run against a real phone export — that needs
@@ -297,7 +306,7 @@ Applied since the audit (verified live 2026-12-06):
 
 ## Test layers
 
-1. `cd server && bun test` — 159 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 161 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
 2. `npx playwright test --config playwright.config.ts` — 15 pass across
    three specs, and each test also passes in isolation (`-g <name>`):
