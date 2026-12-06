@@ -68,7 +68,9 @@ export type ApiChat = {
 export type ApiMessage = {
   id: string;
   chat_jid: string;
-  sender_jid: string;
+  /** The sender's JID for a synced row. NULL for an imported one — an
+   *  export carries no JID — so read it as `string | null`. */
+  sender_jid: string | null;
   sender_name: string | null;
   timestamp: string;
   content: string | null;

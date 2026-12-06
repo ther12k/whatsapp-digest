@@ -48,6 +48,14 @@ async function login(page: Page): Promise<void> {
   await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible({ timeout: 20_000 });
 }
 
+/** Open Settings → Chat import. The tab's name is matched exactly on
+ *  purpose: once an import has run, the activity feed lists buttons named
+ *  "chat imported {…}", which a loose /chat import/i also matches. */
+async function openChatImport(page: Page): Promise<void> {
+  await page.getByRole("navigation", { name: /primary/i }).getByRole("button", { name: /settings/i }).click();
+  await page.getByRole("button", { name: "Chat import", exact: true }).click();
+}
+
 // Each test takes Playwright's own `page` fixture: a fresh browser context
 // per test (fresh cookie jar), closed by the fixture when the test ends.
 // No page or context is shared, so nothing leaks between tests.
@@ -146,8 +154,7 @@ test("logout returns to the login form and the session no longer works", async (
 test("the chat import panel takes an export and shows the countable report", async ({ page }) => {
   // Synthetic .txt only; nothing from a real phone is used in the suite.
   await login(page);
-  await page.getByRole("navigation", { name: /primary/i }).getByRole("button", { name: /settings/i }).click();
-  await page.getByRole("button", { name: /chat import/i }).click();
+  await openChatImport(page);
   await expect(page.getByRole("heading", { name: /chat import/i }).first()).toBeVisible();
   // Fill the form the way an operator does.
   await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic browser import");
@@ -167,4 +174,43 @@ test("the chat import panel takes an export and shows the countable report", asy
   // Re-importing the same export reports duplicates instead of adding rows.
   await page.getByRole("button", { name: /^import chat$/i }).click();
   await expect(page.getByText(/2 already present/i)).toBeVisible({ timeout: 20_000 });
+});
+
+test("the app still loads once a chat has been imported, and the chat reads with its names", async ({ page }) => {
+  // Every imported row is stored WITHOUT a sender JID — an export carries
+  // none. The app's loader used to hash that field as if it were always
+  // there, so the first real import left the dashboard unable to load.
+  await login(page);
+  await openChatImport(page);
+  await page.locator('input[placeholder="e.g. M2MPD Team"]').fill("Synthetic imported reader");
+  await page.locator('input[placeholder="optional"]').fill("Synthetic owner");
+  const exportText = [
+    "[1/11/24, 09.00.12] Synthetic Alice: fixtureterm: imported reader line",
+    "[1/11/24, 09.01.00] You: synthetic own line from the export",
+    "[2/11/24, 09.02.00] Synthetic Bob: second imported sender",
+  ].join("\n");
+  await page.locator('input[type="file"]').first().setInputFiles({
+    name: "synthetic-export.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from(exportText, "utf8"),
+  });
+  await page.getByRole("button", { name: /^import chat$/i }).click();
+  await expect(page.getByText(/Imported 3 of 3 parsed messages/i)).toBeVisible({ timeout: 20_000 });
+  // A fresh load of the whole app, with the imported chat now in the store.
+  // A reload stays on the screen it was on, so the shell is what proves the
+  // load: before the fix nothing but the error line rendered.
+  await page.reload();
+  await expect(page.getByRole("button", { name: /sign out/i })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("Could not load the live archive")).toHaveCount(0);
+  // The imported chat opens in the reader under the names the export used
+  // — "You:" under the self name the operator typed.
+  await page.getByRole("navigation", { name: /primary/i }).getByRole("button", { name: /^chats/i }).click();
+  await page.getByText("Synthetic imported reader").first().click();
+  await expect(page.getByText(/fixtureterm: imported reader line/i)).toBeVisible({ timeout: 15_000 });
+  // The name above each bubble — not the sender filter's <option>, which
+  // carries the same text but is never "visible" while the select is shut.
+  const bubbleSender = (name: string) => page.locator("span.sender", { hasText: name }).first();
+  await expect(bubbleSender("Synthetic Alice")).toBeVisible();
+  await expect(bubbleSender("Synthetic Bob")).toBeVisible();
+  await expect(bubbleSender("Synthetic owner")).toBeVisible();
 });
