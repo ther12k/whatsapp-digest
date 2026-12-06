@@ -482,8 +482,11 @@ number that must not be linked to GOWA. What an operator needs to know:
   same export; each re-import only adds the files still missing. The
   importer's own size rules cannot be enforced ahead of that limit: they
   are per part, and a part's size exists only after the multipart body has
-  been parsed. A session is checked ahead of the parse, though: an upload
-  without one is refused before any of its body is read.
+  been parsed. The app does check the session ahead of the parse, so an
+  upload without one is refused before the app reads any of its body — but
+  NPM in front still buffers the whole request first (up to 2000 MB), so
+  from the internet that refusal arrives only after the upload has been
+  received. See `docs/PROD_STATUS.md`, "Chat-export import".
 - Reports live in `import_runs` / `import_run_items` (counts, reasons, line
   numbers) and are listed by `GET /api/import/runs`.
 

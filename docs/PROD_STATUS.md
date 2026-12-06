@@ -3,7 +3,7 @@
 Deployed on ther12k at `wac.rizeva.my.id` (port 3002, `wac.service` user
 unit), schema **v11**, **Elysia 2.0.0-rc.7** (release candidate, pinned
 exactly; npm `latest` is still the 1.4.32 stable line). Last verified
-**2026-12-06** (live `curl` + login):
+**2026-12-07** (live `curl` + login):
 
 - **No network-level access control.** NPM proxy host id 27 has
   `access_list_id = 0` (access list 1 `wac-basic-auth` exists but is
@@ -124,15 +124,26 @@ downloads the media files separately, and uploads both at
   pre-parse hook to read. What bounds memory before that point is Bun's own
   request limit (about 128 MB), which Bun enforces before the app is called
   whenever the request states its size.
-- **An upload without a session is refused before its body is read.** Elysia
-  parses a request body ahead of `beforeHandle`, where the session guard
-  lives, so an unauthenticated upload used to be read in full before it got
-  its 401 — measured on 2026-12-06: 129 MB pulled from a client that never
-  stopped sending, then Bun's bare `413`. An `onRequest` hook, the only one
-  ahead of the parse, now refuses it first, through the same session lookup
-  the guard uses (measured: 0–2 MB, under 25 ms). The guard still runs
-  after it. This covers the import upload only: every other authed POST
-  still has its — small — body parsed before the guard answers.
+- **An upload without a session is refused before the app reads its body —
+  once it reaches the app.** Elysia parses a request body ahead of
+  `beforeHandle`, where the session guard lives, so an unauthenticated
+  upload used to be read in full before it got its 401 (measured
+  2026-12-06 against the app directly: 129 MB pulled from a client that
+  never stopped sending, then Bun's bare `413`). Since PR #14 an
+  `onRequest` hook — the only one ahead of the parse — refuses it first,
+  through the same session lookup the guard uses, and the guard still runs
+  after it. Measured straight to the app on 2026-12-07: `401` in 4 ms, a
+  32 MB body refused in 19 ms.
+  **From the internet this changes nothing yet.** NPM, the reverse proxy in
+  front of the app, reads a whole request body before it forwards anything
+  (`client_max_body_size 2000m`; request buffering is left at nginx's
+  default, on). Measured through NPM on 2026-12-07: a stream held open got
+  no answer for 10 s, and a 32 MB body got its `401` only after 6.3 s, once
+  all of it had arrived. Closing that takes two directives on the proxy
+  host — `proxy_request_buffering off;` and `client_max_body_size 128m;` —
+  which is an operator change and has not been made. This covers the
+  import upload only: every other authed POST still has its — small — body
+  parsed before the guard answers.
 - Parsing handles Android (`[1/11/24, 09.00.12]`, `1/11/24, 09.00 -`) and
   iOS (`[01/11/2024, 09:00:12]`, 12-hour with AM/PM) timestamps,
   multi-line bodies, media placeholders, and lines the phone prefixes with
@@ -336,6 +347,10 @@ Applied since the audit (verified live 2026-12-06):
   none exists for the Jakarta date) and on demand. A timer needs operator
   approval.
 - **Voice-note transcription.** Out of scope for v1.
+- **Reverse-proxy buffering.** NPM reads a whole request body — up to
+  2000 MB — before the app sees it, so the app's pre-parse refusal of an
+  unauthenticated upload does not yet protect the public path. Two
+  directives on the wac proxy host would; see "Chat-export import" above.
 - **GitHub object purge.** History was rewritten to root `14d2746`, but
   old commits (`477d1c3`, `0ea29c0`, `210b218`) are still served by
   GitHub's cached views. Only GitHub support can purge them; a ticket is
