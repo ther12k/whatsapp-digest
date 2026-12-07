@@ -920,6 +920,95 @@ describe("settings + exports (single store)", () => {
   });
 });
 
+describe("requests the server cannot read", () => {
+  // The framework parses a body before `beforeHandle`, and the session guard
+  // takes the whole context, so every authed route reads its body before the
+  // guard answers. This used to fall through to the generic handler: a
+  // 500, with a stack trace in the log for something the client did.
+  const AS_JSON = { "content-type": "application/json" };
+  const AS_MULTIPART = { "content-type": "multipart/form-data; boundary=zz" };
+  const garbage = "short, and not what the header says";
+  const refused = { error: "bad_request", message: "The request body could not be read." };
+
+  const post = (path: string, headers: Record<string, string>, withSession: boolean, body = garbage) =>
+    fetch(`${base}${path}`, {
+      method: "POST",
+      headers: withSession ? { ...headers, Cookie: cookie } : headers,
+      body,
+    });
+
+  /** What the app itself logs (`[api] …`) while `fn` runs. */
+  async function apiLogDuring(fn: () => Promise<void>): Promise<unknown[][]> {
+    const logged: unknown[][] = [];
+    const original = { error: console.error, warn: console.warn };
+    const capture = (...args: unknown[]) => {
+      if (typeof args[0] === "string" && args[0].startsWith("[api]")) logged.push(args);
+    };
+    console.error = capture;
+    console.warn = capture;
+    try {
+      await fn();
+    } finally {
+      console.error = original.error;
+      console.warn = original.warn;
+    }
+    return logged;
+  }
+
+  test("a body that cannot be parsed is 400 on every route that reads one, with or without a session", async () => {
+    // Without a session it is 400, not 401: the body is read first. No
+    // handler below runs, whichever way this goes.
+    for (const withSession of [false, true]) {
+      for (const [path, headers] of [
+        ["/api/auth/login", AS_JSON],
+        ["/api/auth/change-password", AS_MULTIPART],
+        ["/api/digests/generate", AS_JSON],
+        ["/api/digests/probe", AS_JSON],
+        ["/api/sync/run", AS_JSON],
+        ["/api/media/fetch", AS_MULTIPART],
+      ] as const) {
+        const res = await post(path, headers, withSession);
+        expect({ path, withSession, status: res.status }).toEqual({ path, withSession, status: 400 });
+        expect(await res.json()).toEqual(refused);
+      }
+    }
+  });
+
+  test("with a session nothing of it runs, and the log gets the parser's error class and nothing else", async () => {
+    const runs = () => (db.query("SELECT COUNT(*) AS c FROM import_runs").get() as { c: number }).c;
+    const backups = () => readdirSync(join(dir, "backups")).length;
+    const starred = () => (db.query("SELECT COUNT(*) AS c FROM starred_messages").get() as { c: number }).c;
+    const settingsBefore = (await req("/api/settings")).text;
+    const before = { runs: runs(), backups: backups(), starred: starred() };
+
+    const logged = await apiLogDuring(async () => {
+      for (const [path, method, headers] of [
+        ["/api/import/chat", "POST", AS_MULTIPART],
+        ["/api/settings", "PUT", AS_JSON],
+        ["/api/backup", "POST", AS_JSON],
+        [`/api/messages/${GROUP_IDS[0]}/star`, "POST", AS_JSON],
+      ] as const) {
+        const res = await fetch(`${base}${path}`, { method, headers: { ...headers, Cookie: cookie }, body: garbage });
+        expect({ path, status: res.status }).toEqual({ path, status: 400 });
+        expect(await res.json()).toEqual(refused);
+      }
+    });
+
+    expect({ runs: runs(), backups: backups(), starred: starred() }).toEqual(before);
+    expect((await req("/api/settings")).text).toBe(settingsBefore);
+    expect(logged.filter((args) => String(args[0]).includes("unhandled error"))).toEqual([]);
+    expect(logged).toHaveLength(4);
+    // A parser's message may quote the body, and an upload here is a chat
+    // export: no Error object may reach the log, and no body text does.
+    for (const args of logged) {
+      expect(args).toHaveLength(1);
+      expect(typeof args[0]).toBe("string");
+      expect(String(args[0])).toMatch(/^\[api\] request body could not be read \([A-Za-z_]+\)$/);
+      expect(String(args[0])).not.toContain(garbage);
+    }
+  });
+});
+
 describe("change-password + logout", () => {
   test("change-password rejects a wrong current password, accepts the right one", async () => {
     const bad = await req("/api/auth/change-password", {
