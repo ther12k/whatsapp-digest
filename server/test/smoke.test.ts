@@ -960,22 +960,21 @@ describe("requests the server cannot read", () => {
     return logged;
   }
 
-  test("a body that cannot be parsed is 400 on every route that reads one, with or without a session", async () => {
-    // Without a session it is 400, not 401: the body is read first. No
-    // handler below runs, whichever way this goes.
-    for (const withSession of [false, true]) {
-      for (const [path, headers] of [
-        ["/api/auth/login", AS_JSON],
-        ["/api/auth/change-password", AS_MULTIPART],
-        ["/api/digests/generate", AS_JSON],
-        ["/api/digests/probe", AS_JSON],
-        ["/api/sync/run", AS_JSON],
-        ["/api/media/fetch", AS_MULTIPART],
-      ] as const) {
-        const res = await post(path, headers, withSession);
-        expect({ path, withSession, status: res.status }).toEqual({ path, withSession, status: 400 });
-        expect(await res.json()).toEqual(refused);
-      }
+  test("with a session a body that cannot be parsed is 400 on every route that reads one", async () => {
+    // Without a session none of these bodies is read at all: the answer is
+    // 401 before the parse, and session-before-body.test.ts proves that per
+    // route. No handler below runs, whichever way this goes.
+    for (const [path, headers] of [
+      ["/api/auth/login", AS_JSON],
+      ["/api/auth/change-password", AS_MULTIPART],
+      ["/api/digests/generate", AS_JSON],
+      ["/api/digests/probe", AS_JSON],
+      ["/api/sync/run", AS_JSON],
+      ["/api/media/fetch", AS_MULTIPART],
+    ] as const) {
+      const res = await post(path, headers, true);
+      expect({ path, status: res.status }).toEqual({ path, status: 400 });
+      expect(await res.json()).toEqual(refused);
     }
   });
 
@@ -1013,9 +1012,11 @@ describe("requests the server cannot read", () => {
     }
   });
 
-  test("a Content-Type the route does not take is 415, with or without a session", async () => {
-    // Refused from the header alone, before the body is read.
-    for (const withSession of [false, true]) {
+  test("with a session a Content-Type the route does not take is 415", async () => {
+    // Refused from the header alone, before the body is read. Without a
+    // session the authed routes answer 401 earlier still (the public login
+    // route is the exception: it has no session to ask for).
+    for (const withSession of [true, false]) {
       for (const headers of NOT_JSON) {
         for (const [path, method] of [
           ["/api/auth/login", "POST"],
@@ -1030,8 +1031,11 @@ describe("requests the server cannot read", () => {
             headers: withSession ? { ...headers, Cookie: cookie } : headers,
             body: garbage,
           });
-          expect({ path, withSession, status: res.status }).toEqual({ path, withSession, status: 415 });
-          expect(await res.json()).toEqual(wrongType);
+          const isPublic = path === "/api/auth/login";
+          const expected =
+            !withSession && !isPublic ? { status: 401, error: "unauthorized" } : { status: 415, error: "unsupported_media_type" };
+          const json = (await res.json()) as { error: string };
+          expect({ path, withSession, status: res.status, error: json.error }).toEqual({ path, withSession, ...expected });
         }
       }
     }

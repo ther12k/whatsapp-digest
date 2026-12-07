@@ -95,9 +95,13 @@ export interface AppContext {
   db: Database;
 }
 
-/** The chat-export upload — the one authed route whose body is large. It
- *  is refused before that body is parsed; see `onRequest` below. */
+/** The chat-export upload — the authed route whose body is large. */
 const IMPORT_CHAT_PATH = "/api/import/chat";
+
+/** The routes anyone may send a body to: there is no session to check
+ *  yet. Every other route under /api that is not a GET asks for the
+ *  session before its body is read; see `onRequest`. */
+const PUBLIC_BODY_ROUTES = new Set(["/api/auth/setup", "/api/auth/login", "/api/auth/logout"]);
 
 type Ctx = AppContext & {
   request: Request;
@@ -141,7 +145,7 @@ function cookieFromHeader(header: string | null, name: string): string | undefin
 }
 
 /** The session a cookie value names, or null. One definition for the
- *  session guard and for the check that runs before an upload's body is
+ *  session guard and for the check that runs before a request body is
  *  parsed, so the two cannot disagree about what a valid session is. */
 function sessionForCookieValue(raw: string | undefined, config: AppConfig, db: Database): Session | null {
   const token = parseSessionCookie(raw, config.sessionSecret);
@@ -154,13 +158,17 @@ function currentSession(ctx: Ctx, config: AppConfig, db: Database): Session | nu
 
 /** The request path as the pre-parse check matches it: percent-decoding
  *  undone and one trailing slash dropped, so no other spelling of a route
- *  slips past that check. */
-function requestPathOf(request: Request): string {
+ *  slips past that check. (Repeated leading slashes and `.`/`..` segments
+ *  need no handling: the server normalises those before the app sees the
+ *  path.) Null when the path cannot be decoded — the router still matches
+ *  such a path through a parameter, as in `/api/media/:id/fetch`, so the
+ *  check must not take it for a path of its own to ignore. */
+function requestPathOf(request: Request): string | null {
   let path: string;
   try {
     path = decodeURIComponent(new URL(request.url).pathname);
   } catch {
-    return "";
+    return null;
   }
   return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
 }
@@ -412,18 +420,28 @@ export function createApp(config: AppConfig, db: Database) {
       return { ok: true };
     })
 
-    // ---- before the body is parsed: the upload route ----------------------
+    // ---- before the body is parsed: every authed route that takes one ----
     // Elysia parses a request body BEFORE `beforeHandle`, so the session
-    // guard below answered an unauthenticated upload only after its whole
-    // body had been read (up to the server's request limit). `onRequest`
-    // is the one hook that runs ahead of the parse, and a Response returned
-    // from it ends the request. It exists at app level only in this
-    // Elysia, so it is scoped here to the import upload. The guard still
-    // runs after it: a request this check missed is refused by the guard
-    // exactly as before, so it can only move a refusal earlier, never
-    // remove one.
+    // guard below used to answer an unauthenticated request only after its
+    // whole body had been read and parsed. `onRequest` is the one hook that
+    // runs ahead of the parse, and a Response returned from it ends the
+    // request. It exists at app level only in this Elysia, so it is scoped
+    // here by method and path rather than by route group: anything under
+    // /api that is not a GET and not one of the three auth routes needs a
+    // session first. That is deliberately broader than a list of authed
+    // routes, so a route added later is covered without being remembered;
+    // and it matters for more routes than read a body — the guard takes the
+    // whole context, so the framework assumes every authed route does.
+    // The guard still runs after this: a request this check let through is
+    // asked for its session again exactly as before, so it can only move a
+    // refusal earlier, never remove one.
     .onRequest(({ request }) => {
-      if (request.method !== "POST" || requestPathOf(request) !== IMPORT_CHAT_PATH) return;
+      if (request.method === "GET" || request.method === "HEAD") return;
+      const path = requestPathOf(request);
+      // A path that cannot be decoded is not one of the public routes
+      // either: there the check fails closed.
+      if (path !== null && !path.startsWith("/api/")) return;
+      if (path !== null && PUBLIC_BODY_ROUTES.has(path)) return;
       const raw = cookieFromHeader(request.headers.get("cookie"), SESSION_COOKIE);
       if (!sessionForCookieValue(raw, config, db)) return unauthenticatedResponse();
     })
