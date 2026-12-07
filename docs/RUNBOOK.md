@@ -499,9 +499,10 @@ number that must not be linked to GOWA. What an operator needs to know:
   same export; each re-import only adds the files still missing. The
   importer's own size rules cannot be enforced ahead of that limit: they
   are per part, and a part's size exists only after the multipart body has
-  been parsed. The app checks the session ahead of the parse, and since
+  been parsed. The app asks for the session ahead of the parse on every
+  authed route that is not a GET — this upload included — and since
   2026-12-07 the proxy no longer buffers a body first, so from the
-  internet an upload without a session is refused within milliseconds.
+  internet a request without a session is refused within milliseconds.
   See `docs/PROD_STATUS.md`, "Chat-export import".
 - Reports live in `import_runs` / `import_run_items` (counts, reasons, line
   numbers) and are listed by `GET /api/import/runs`.
