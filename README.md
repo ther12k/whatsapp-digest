@@ -323,6 +323,14 @@ What the upgrade changed in this codebase:
   validation failure and problem+json for 404. This app keeps its existing
   contract (400 `{error:"validation_error"}`, 404 `{error:"not_found"}`) via
   the class handlers in `server/src/app.ts`.
+- Two more of the framework's own errors are the client's doing and are
+  answered as such instead of falling into the generic handler (which
+  answers 500 and logs): a body that cannot be parsed is
+  400 `{error:"bad_request"}` (`ParseError`), and a `Content-Type` that
+  does not fit a typed body is 415 `{error:"unsupported_media_type"}`.
+  `ElysiaStatus` is not an `Error` subclass, so the typed
+  `.onError(Class, fn)` overloads reject it; the generic handler checks for
+  it with `instanceof`.
 - Everything else the app uses is unchanged: cookies (`cookie[...].set/remove`
   with HttpOnly/SameSite/Secure), `.guard({beforeHandle})` short-circuiting,
   typed `t.Object`/`t.Record`/`t.Optional`, wildcard `*` params, `listen()`

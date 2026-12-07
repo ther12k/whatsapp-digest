@@ -120,6 +120,13 @@ ss -tlnp | grep 3001
 curl -s http://127.0.0.1:3002/api/health | head -c 500
 ```
 
+Two `[api]` lines mean different things.
+`[api] request body could not be read (SyntaxError)` is a client's mistake
+— a malformed login request, an upload cut off before its closing boundary
+— answered `400`; nothing ran, and the line names only the parser's error
+class, never the body. `[api] unhandled error:` is a real fault: answered
+`500`, and what follows it is the error to read.
+
 "Healthy" means: service `active (running)` + port 3002 listening on
 127.0.0.1 + `GET /api/health` returns 200 with the real DB counts +
 the UI loads through `https://wac.rizeva.my.id` + the header shows
