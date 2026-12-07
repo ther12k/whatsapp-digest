@@ -123,9 +123,11 @@ downloads the media files separately, and uploads both at
   after the parse, and a chunked upload carries no `Content-Length` for a
   pre-parse hook to read. What bounds memory before that point is Bun's own
   request limit (about 128 MB), which Bun enforces before the app is called
-  whenever the request states its size.
-- **An upload without a session is refused before the app reads its body —
-  once it reaches the app.** Elysia parses a request body ahead of
+  whenever the request states its size. From the internet the proxy's limit
+  is the same 128 MB and answers first (since 2026-12-07; see the next
+  bullet).
+- **An upload without a session is refused before the app reads its body.**
+  Elysia parses a request body ahead of
   `beforeHandle`, where the session guard lives, so an unauthenticated
   upload used to be read in full before it got its 401 (measured
   2026-12-06 against the app directly: 129 MB pulled from a client that
@@ -134,14 +136,27 @@ downloads the media files separately, and uploads both at
   through the same session lookup the guard uses, and the guard still runs
   after it. Measured straight to the app on 2026-12-07: `401` in 4 ms, a
   32 MB body refused in 19 ms.
-  **From the internet this changes nothing yet.** NPM, the reverse proxy in
-  front of the app, reads a whole request body before it forwards anything
-  (`client_max_body_size 2000m`; request buffering is left at nginx's
-  default, on). Measured through NPM on 2026-12-07: a stream held open got
-  no answer for 10 s, and a 32 MB body got its `401` only after 6.3 s, once
-  all of it had arrived. Closing that takes two directives on the proxy
-  host — `proxy_request_buffering off;` and `client_max_body_size 128m;` —
-  which is an operator change and has not been made. This covers the
+  **From the internet it holds since 2026-12-07.** Until then NPM, the
+  reverse proxy in front of the app, read a whole request body before it
+  forwarded anything (`client_max_body_size 2000m` from NPM's own defaults,
+  request buffering on). Measured through NPM: a stream held open got no
+  answer for 10 s, and a 32 MB body got its `401` only after 6.3 s, once
+  all of it had arrived. The proxy host now carries
+  `proxy_request_buffering off;` and `client_max_body_size 128m;` in its
+  Advanced configuration (applied 2026-12-07 04:14 UTC through NPM's API,
+  which is what saving in its UI does; nginx was reloaded, not restarted).
+  Measured from outside afterwards, without a session: a chunked stream
+  with 1 KB sent and then held open got its `401` in 76 ms; a 32 MB body
+  got its `401` in 65 ms, with about 2 MB on the wire; a request that
+  declares 128 MB + 1 byte is refused by the proxy with `413` before any
+  of its body arrives. In a real browser both reach the page as statuses:
+  a 5 MB upload as `401`, a 129 MB one as the proxy's `413` once the upload
+  has run (23 s here), which the upload form words as "too large" because
+  it goes by the status. A logged-in request body still arrives intact:
+  through the proxy on the box, a login sent in a 1 MB body and a 3 MB
+  multipart body were each read in full. The two lines live in the host's
+  `advanced_config`, so NPM keeps them when it regenerates its config;
+  removing them is the same edit with an empty box. This covers the
   import upload only. Every authed route that is not a GET still has its
   body parsed before the guard answers, whether or not its handler reads
   one: the guard takes the whole context, so the framework assumes each of
@@ -362,10 +377,6 @@ Applied since the audit (verified live 2026-12-06):
   none exists for the Jakarta date) and on demand. A timer needs operator
   approval.
 - **Voice-note transcription.** Out of scope for v1.
-- **Reverse-proxy buffering.** NPM reads a whole request body — up to
-  2000 MB — before the app sees it, so the app's pre-parse refusal of an
-  unauthenticated upload does not yet protect the public path. Two
-  directives on the wac proxy host would; see "Chat-export import" above.
 - **GitHub object purge.** History was rewritten to root `14d2746`, but
   old commits (`477d1c3`, `0ea29c0`, `210b218`) are still served by
   GitHub's cached views. Only GitHub support can purge them; a ticket is

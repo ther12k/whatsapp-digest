@@ -42,6 +42,14 @@ ther12k. Companion to the design doc
   absent from the generated nginx config. Unauthenticated `/` and
   `/api/health` answer `200`; every `/api/*` data route answers `401` until
   a session exists.
+- **Since 2026-12-07:** proxy host 27's Advanced configuration holds two
+  lines, `proxy_request_buffering off;` and `client_max_body_size 128m;`,
+  so the proxy forwards a request body as it arrives instead of buffering
+  it, and refuses more than 128 MB itself. Check:
+  `sudo grep -nE "proxy_request_buffering|client_max_body_size" /opt/nginx-proxy-manager/data/nginx/proxy_host/27.conf`
+  — expect both. Change it only through NPM (its UI, or
+  `PUT /api/nginx/proxy-hosts/27` with `advanced_config`), for the reason
+  in the next bullet.
 - To restore Basic Auth: attach access list 1 to proxy host 27 in NPM (or
   `PUT /api/nginx/proxy-hosts/27` with `{"access_list_id":1}`). Detaching
   requires the same PUT — editing the DB row directly leaves the generated
@@ -399,6 +407,7 @@ Before treating this as the live deployment, every box must be true:
 - [x] `APP_SESSION_SECRET` set to a long random value on ther12k (and in GitHub secrets if deploys inject it)
 - [x] Real server-side login implemented and verified
 - [ ] NPM Basic Auth **off** since 2026-12-05 (proxy host 27, `access_list_id = 0`) — app session login is the only gate; re-attach access list 1 to restore
+- [ ] NPM proxy host 27 carries `proxy_request_buffering off;` and `client_max_body_size 128m;` (since 2026-12-07) — the proxy forwards a body as it arrives and refuses more than 128 MB; check the generated `27.conf` (§2)
 - [ ] `data/` owner-only permissions; no `.env`, no `*.db`, no media in the repo (CI guard step enforces this)
 - [x] Backup run end-to-end: `VACUUM INTO` copy taken, `integrity_check` passes (restore rehearsal per §5 still to do on a copy, not on the live file)
 - [ ] GOWA disconnect drill: banner shows, jobs pause with reason, operator re-scan + resume sequence works
@@ -483,17 +492,17 @@ number that must not be linked to GOWA. What an operator needs to know:
 - **Date order** is read from the file's own unambiguous dates; if the file
   has none, day-first applies and the report says so. Pick *Month first* on
   the form for a phone that writes `m/d/y`.
-- **One upload is capped at about 128 MB** (the server's request-body
-  limit, below the importer's own 300-file / 25 MB-per-file rules). The
+- **One upload is capped at about 128 MB** — since 2026-12-07 by the
+  proxy, and below that by the server's request-body limit; either is
+  below the importer's own 300-file / 25 MB-per-file rules. The
   browser says so on `413`. Split the media over several uploads of the
   same export; each re-import only adds the files still missing. The
   importer's own size rules cannot be enforced ahead of that limit: they
   are per part, and a part's size exists only after the multipart body has
-  been parsed. The app does check the session ahead of the parse, so an
-  upload without one is refused before the app reads any of its body — but
-  NPM in front still buffers the whole request first (up to 2000 MB), so
-  from the internet that refusal arrives only after the upload has been
-  received. See `docs/PROD_STATUS.md`, "Chat-export import".
+  been parsed. The app checks the session ahead of the parse, and since
+  2026-12-07 the proxy no longer buffers a body first, so from the
+  internet an upload without a session is refused within milliseconds.
+  See `docs/PROD_STATUS.md`, "Chat-export import".
 - Reports live in `import_runs` / `import_run_items` (counts, reasons, line
   numbers) and are listed by `GET /api/import/runs`.
 
