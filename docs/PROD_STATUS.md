@@ -126,16 +126,24 @@ downloads the media files separately, and uploads both at
   whenever the request states its size. From the internet the proxy's limit
   is the same 128 MB and answers first (since 2026-12-07; see the next
   bullet).
-- **An upload without a session is refused before the app reads its body.**
-  Elysia parses a request body ahead of
-  `beforeHandle`, where the session guard lives, so an unauthenticated
-  upload used to be read in full before it got its 401 (measured
+- **A request without a session is refused before the app reads its body,
+  on every authed route that is not a GET.** Elysia parses a request body
+  ahead of `beforeHandle`, where the session guard lives, and the guard
+  takes the whole context, so the framework assumes every authed route
+  reads a body whether or not its handler does. An unauthenticated request
+  used to be read and parsed in full before it got its 401 (measured
   2026-12-06 against the app directly: 129 MB pulled from a client that
-  never stopped sending, then Bun's bare `413`). Since PR #14 an
-  `onRequest` hook — the only one ahead of the parse — refuses it first,
-  through the same session lookup the guard uses, and the guard still runs
-  after it. Measured straight to the app on 2026-12-07: `401` in 4 ms, a
-  32 MB body refused in 19 ms.
+  never stopped sending, then Bun's bare `413`). An `onRequest` hook — the
+  only one ahead of the parse — now asks for the session first, through
+  the same lookup the guard uses, and the guard still runs after it. PR
+  #14 scoped that to the import upload; since 2026-12-07 it covers
+  everything under `/api` that is not a GET and not one of the three auth
+  routes (`setup`, `login`, `logout`), so a route added later is covered
+  without being remembered. A path that cannot be percent-decoded is
+  refused as well: the router still matches such a path through a
+  parameter (`/api/media/:id/fetch`), so the check must not take it for
+  something else. In the tests, each of the ten authed routes answers a
+  body that is still open in about a millisecond.
   **From the internet it holds since 2026-12-07.** Until then NPM, the
   reverse proxy in front of the app, read a whole request body before it
   forwarded anything (`client_max_body_size 2000m` from NPM's own defaults,
@@ -156,20 +164,17 @@ downloads the media files separately, and uploads both at
   through the proxy on the box, a login sent in a 1 MB body and a 3 MB
   multipart body were each read in full. The two lines live in the host's
   `advanced_config`, so NPM keeps them when it regenerates its config;
-  removing them is the same edit with an empty box. This covers the
-  import upload only. Every authed route that is not a GET still has its
-  body parsed before the guard answers, whether or not its handler reads
-  one: the guard takes the whole context, so the framework assumes each of
-  its routes does. Measured 2026-12-07 on `/api/sync/run`, `/api/media/fetch`
-  and `/api/backup`; the first two never touch the body.
+  removing them is the same edit with an empty box.
 - **A request the app cannot read is answered as the client's mistake.**
   A body that cannot be parsed — not JSON where JSON was promised, a
   multipart body with no closing boundary — is `400 {error:"bad_request"}`,
   and a `Content-Type` that does not fit a typed body (`text/plain` to a
   JSON route) is `415 {error:"unsupported_media_type"}`. Until 2026-12-07
   both were `500 {error:"internal_error"}` with a stack trace in the
-  journal, on every route that reads a body, with or without a session, and
-  no handler of ours ran for either. The journal now gets one line per
+  journal, on every route that reads a body, and no handler of ours ran
+  for either. That is with a session. Without one such a body is not read
+  at all: the answer is `401` before the parse (the previous bullet). The
+  journal now gets one line per
   unreadable body naming the parser's error class
   (`[api] request body could not be read (SyntaxError)`) and never the
   body: a parser's message may quote its input, and an upload here is a
@@ -354,8 +359,12 @@ Applied since the audit (verified live 2026-12-06):
 
 ## Test layers
 
-1. `cd server && bun test` — 167 pass, 0 fail, 2 skipped (the opt-in live
-   tests). Stub model endpoint, temp SQLite, no network.
+1. `cd server && bun test` — 199 pass, 0 fail, 2 skipped (the opt-in live
+   tests). `session-before-body.test.ts` takes the routes that take a body
+   from the app's own route table and checks each authed one three ways: a
+   body left open is refused unread, one that cannot be parsed is `401`
+   rather than `400`, and with a session the body reaches its handler. A
+   route added later fails those tests until the check covers it. Stub model endpoint, temp SQLite, no network.
 2. `npx playwright test --config playwright.config.ts` — 15 pass across
    three specs, and each test also passes in isolation (`-g <name>`):
    setup happens once in `beforeAll` through the API, every test gets its
