@@ -34,7 +34,7 @@
 // database and are served ONLY behind the session guard below. There is
 // no public media URL: /api/media/:id/file without a session answers 401.
 import type { Database } from "bun:sqlite";
-import { Elysia, NotFound, ParseError, t, ValidationError } from "elysia";
+import { Elysia, ElysiaStatus, NotFound, ParseError, t, ValidationError } from "elysia";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AppConfig } from "./config";
@@ -289,6 +289,23 @@ export function createApp(config: AppConfig, db: Database) {
       return Response.json({ error: "bad_request", message: "The request body could not be read." }, { status: 400 });
     })
     .onError(({ error }) => {
+      // The framework's own refusal, raised before anything is read, of a
+      // Content-Type that does not fit the route's body schema: text/plain
+      // to a JSON route. It used to be a 500. This is the one status the
+      // framework raises by itself (`status()` is not used in this app), and
+      // every typed body here is JSON, hence the advice. It has no handler
+      // of its own class above: `ElysiaStatus` is not an Error subclass, and
+      // the types only accept those. Any other status still falls through
+      // to be logged.
+      if (error instanceof ElysiaStatus && error.status === 415) {
+        return Response.json(
+          {
+            error: "unsupported_media_type",
+            message: `${error.response}. Send the body as JSON (Content-Type: application/json).`,
+          },
+          { status: 415 },
+        );
+      }
       console.error("[api] unhandled error:", error);
       return Response.json({ error: "internal_error" }, { status: 500 });
     })

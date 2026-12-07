@@ -923,12 +923,17 @@ describe("settings + exports (single store)", () => {
 describe("requests the server cannot read", () => {
   // The framework parses a body before `beforeHandle`, and the session guard
   // takes the whole context, so every authed route reads its body before the
-  // guard answers. This used to fall through to the generic handler: a
-  // 500, with a stack trace in the log for something the client did.
+  // guard answers. Both mistakes below used to fall through to the generic
+  // handler: a 500, with a stack trace in the log for something the client did.
   const AS_JSON = { "content-type": "application/json" };
   const AS_MULTIPART = { "content-type": "multipart/form-data; boundary=zz" };
+  const NOT_JSON = ["text/plain", "application/octet-stream"].map((type) => ({ "content-type": type }));
   const garbage = "short, and not what the header says";
   const refused = { error: "bad_request", message: "The request body could not be read." };
+  const wrongType = {
+    error: "unsupported_media_type",
+    message: "Unsupported Media Type. Send the body as JSON (Content-Type: application/json).",
+  };
 
   const post = (path: string, headers: Record<string, string>, withSession: boolean, body = garbage) =>
     fetch(`${base}${path}`, {
@@ -1006,6 +1011,35 @@ describe("requests the server cannot read", () => {
       expect(String(args[0])).toMatch(/^\[api\] request body could not be read \([A-Za-z_]+\)$/);
       expect(String(args[0])).not.toContain(garbage);
     }
+  });
+
+  test("a Content-Type the route does not take is 415, with or without a session", async () => {
+    // Refused from the header alone, before the body is read.
+    for (const withSession of [false, true]) {
+      for (const headers of NOT_JSON) {
+        for (const [path, method] of [
+          ["/api/auth/login", "POST"],
+          ["/api/auth/change-password", "POST"],
+          ["/api/digests/generate", "POST"],
+          ["/api/backup", "POST"],
+          ["/api/settings", "PUT"],
+          [`/api/messages/${GROUP_IDS[0]}/star`, "POST"],
+        ] as const) {
+          const res = await fetch(`${base}${path}`, {
+            method,
+            headers: withSession ? { ...headers, Cookie: cookie } : headers,
+            body: garbage,
+          });
+          expect({ path, withSession, status: res.status }).toEqual({ path, withSession, status: 415 });
+          expect(await res.json()).toEqual(wrongType);
+        }
+      }
+    }
+    // The upload route has no typed body, so it takes any Content-Type and
+    // answers with what it needs.
+    const upload = await post("/api/import/chat", { "content-type": "text/plain" }, true);
+    expect(upload.status).toBe(400);
+    expect(await upload.json()).toMatchObject({ error: "bad_upload" });
   });
 });
 
