@@ -142,8 +142,23 @@ downloads the media files separately, and uploads both at
   all of it had arrived. Closing that takes two directives on the proxy
   host — `proxy_request_buffering off;` and `client_max_body_size 128m;` —
   which is an operator change and has not been made. This covers the
-  import upload only: every other authed POST still has its — small — body
-  parsed before the guard answers.
+  import upload only. Every authed route that is not a GET still has its
+  body parsed before the guard answers, whether or not its handler reads
+  one: the guard takes the whole context, so the framework assumes each of
+  its routes does. Measured 2026-12-07 on `/api/sync/run`, `/api/media/fetch`
+  and `/api/backup`; the first two never touch the body.
+- **A request the app cannot read is answered as the client's mistake.**
+  A body that cannot be parsed — not JSON where JSON was promised, a
+  multipart body with no closing boundary — is `400 {error:"bad_request"}`,
+  and a `Content-Type` that does not fit a typed body (`text/plain` to a
+  JSON route) is `415 {error:"unsupported_media_type"}`. Until 2026-12-07
+  both were `500 {error:"internal_error"}` with a stack trace in the
+  journal, on every route that reads a body, with or without a session, and
+  no handler of ours ran for either. The journal now gets one line per
+  unreadable body naming the parser's error class
+  (`[api] request body could not be read (SyntaxError)`) and never the
+  body: a parser's message may quote its input, and an upload here is a
+  chat export. Bun's bare `413` for a request over its limit is unchanged.
 - Parsing handles Android (`[1/11/24, 09.00.12]`, `1/11/24, 09.00 -`) and
   iOS (`[01/11/2024, 09:00:12]`, 12-hour with AM/PM) timestamps,
   multi-line bodies, media placeholders, and lines the phone prefixes with
@@ -324,7 +339,7 @@ Applied since the audit (verified live 2026-12-06):
 
 ## Test layers
 
-1. `cd server && bun test` — 164 pass, 0 fail, 2 skipped (the opt-in live
+1. `cd server && bun test` — 167 pass, 0 fail, 2 skipped (the opt-in live
    tests). Stub model endpoint, temp SQLite, no network.
 2. `npx playwright test --config playwright.config.ts` — 15 pass across
    three specs, and each test also passes in isolation (`-g <name>`):
